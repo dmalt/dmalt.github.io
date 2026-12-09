@@ -1,19 +1,19 @@
 ---
 title: SGEMM
 date: 2026-11-23
-draft: true
+draft: false
 showTableOfContents: true
 ---
 
 ## The what and why
 
-Recently I embarked on a journey of learning the ins and outs of the ML models
-machinery. One corner of it that specifically drew my attention is CUDA
-programming -- tooling that powers those fast matrix multiplications that make
-modern AI possible in the first place. And since I think the best way to
-learn a thing is to build it yourself, I decided to lockstep [Boehm's excellent
-worklog](https://siboehm.com/articles/22/CUDA-MMM) on coding a matrix
-multiplication kernel performing at about 94% of cuBLAS.
+<!-- Recently I embarked on a journey of learning the ins and outs of the ML models -->
+<!-- machinery. One corner of it that specifically drew my attention is CUDA -->
+<!-- programming -- tooling that powers those fast matrix multiplications that make -->
+<!-- modern AI possible in the first place. And since I think the best way to -->
+<!-- learn a thing is to build it yourself, I decided to lockstep [Boehm's excellent -->
+<!-- worklog](https://siboehm.com/articles/22/CUDA-MMM) on coding a matrix -->
+<!-- multiplication kernel performing at about 98% of cuBLAS. -->
 
 This post is my account of re-implementing a large chunk of the ladder, but more in
 the
@@ -21,13 +21,13 @@ the
 fashion: I profile each intermediate kernel to see if the numbers pave the
 same path as the original worklog suggests, while learning the tooling in the process.
 
-In the end, I reach a similar 94% of cuBLAS performance, albeit with a different
-kernel (makes sense, I use a T4 GPU vs Boehm's A6000). Most importantly though,
-using the profiler revealed that the textbook story about the data locality and
-optimizing the off-chip memory usage appears to be over-simplified and somewhat
-misleading: the L1 cache absorbs most of the hit for the DRAM access, and the
-real story behind some of the performance gains actually involves the on-chip
-optimizations.
+In the end, I reach 98% of cuBLAS performance, same order as Boehm's 94% albeit
+with a different kernel (makes sense, I use a T4 GPU vs Boehm's A6000). Most
+importantly though, using the profiler revealed that the textbook story about
+the data locality and optimizing the off-chip memory usage appears to be
+over-simplified and somewhat misleading: the L1 cache absorbs most of the hit
+for the DRAM access, and the real story behind some of the performance gains
+actually involves the on-chip optimizations.
 
 More generally, I once again confirmed for myself that closing the feedback
 loop with the proper tooling when doing the performance optimizations is very
@@ -1184,15 +1184,18 @@ reduce the number of wavefronts, only the number of instructions.
 
 Solving the bank conflicts didn't do much for Boehm apart from making the
 kernels slower on his A6000. In my experiments on a T4, however, resolving the
-bank conflicts resulted in a significant boost from 69.3 down to 60.62 ms.
+bank conflicts resulted in a 12% boost from 69.3 down to 60.62 ms.
 
-We see from the Memory Workload Analysis section that the shared load bank
-conflicts are gone (shared store bank conflicts at the same time are up by 100%
--- to 33554432). And for the first time we see that SMEM is not the main cause
-of the warp stalls! MIO throttle at 1.3 cycles subsided to "Stall Not Selected"
+And for the first time we see that SMEM is not the main cause of the warp
+stalls! MIO throttle at 1.3 cycles subsided to "Stall Not Selected"
 with 1.88 cycles out of 8 warp cycles per issued instruction:
 
 ![k29 warp stalls](assets/k29_warp_stalls.png)
+
+> [!NOTE]
+> "Stall Not Selected" means that the warp was ready, but another warp was
+> selected instead. It's not really a stall. [Nvidia docs on
+> this](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#warp-stall-reasons)
 
 Regarding the bank conflicts themselves, we see from the "Memory Workload
 Analysis / Shared Memory" tables that for the shared loads they are gone
@@ -1207,9 +1210,8 @@ completely:
 | Other              | ... | 0 (+0%)              |
 | **Total**          | ... | 33554432 (-88.24%)   |
 
-At the same time, the Shared Store conflicts are up by 100%. Shared stores are not
-the problem however: those are the minority (total is down by 88%) and we're no longer
-bottlenecked by the shared memory (MIO is not the top warp stall).
+At the same time, the Shared Store conflicts are up by 100%. Shared stores are
+not the problem however: those are the minority -- total is still down by 88%.
 
 For curiosity let's look at "L1 Wavefronts Shared Excessive" metric to see
 where the shared store conflicts originate from:
@@ -1242,22 +1244,91 @@ As[iDot * BM + tRow * TM + iTM];` in both cases, which produces 2 `LDS.U.128`
 broadcasts at 2 wavefronts each totalling 4 wavefronts. So altogether we have 20
 wavefronts for k28 and 12 wavefronts for k29, (20 - 12) / 20 = 40%.
 
-| per warp, per `iDot`                  | k28 instructions  | k28 wavefronts | k29 instructions  | k29 wavefronts  |
-| ------------------------------------- | ----------------- | -------------- | ----------------- | --------------- |
-| `As`                                  | 2 × `LDS.U.128`   | 2 × 2 = 4      | 2 × `LDS.U.128`   | 2 × 2 = 4       |
-| `Bs`                                  | 2 × `LDS.U.128`   | 2 × 8 = 16     | 8 × `LDS.U`       | 8 × 1 = 8       |
-| total                                 | 4                 | 20             | 10                | 12              |
-| × 8 `iDot` × 512 K-steps × 8192 warps | 134217728         | 671088640      | **335544320**     | **402653184**   |
+| What we load     | k28 instructions | k28 wavefronts | k29 instructions | k29 wavefronts |
+| ---------------- | ---------------- | -------------- | ---------------- | -------------- |
+| `As`             | 2 x `LDS.U.128`  | 2 x 2 = 4      | 2 x `LDS.U.128`  | 2 x 2 = 4      |
+| `Bs`             | 2 x `LDS.U.128`  | 2 x 8 = 16     | 8 x `LDS.U`      | 8 x 1 = 8      |
+| total            | 4                | 20             | 10               | 12             |
+| total per kernel | 134,217,728      | 671,088,640    | 335,544,320      | 402,653,184    |
+
+The ultimate limit we should hit for an optimal kernel is the floating point
+arithmetic (FMA) pipeline. For k29 it's at 74.42% utilization, suggesting
+another 25% duration cut should be theoretically possible.
+
+![k29 pipes utilization](assets/k29_pipes.png)
+
+What's holding us back? Let's take another look at the warp stall statistics:
+
+![k29 warp stalls](assets/k29_warp_stalls.png)
+
+We see that even though MIO Throttle is not at the top anymore, it's still the
+top stall reason we can do something about. Indeed, 'Stall Not Selected' is
+not really a stall, as we discussed earlier, and 'Stall Math Pipe Throttle' is what
+we should see on top for the compute-bound kernel (which SGEMM is).
+
+'MIO Throttle' really boils down to two things:
+
+1. how many SMEM instructions we execute
+2. how much time each one takes
+
+Previously we've been attacking both by reducing the number of wavefronts: the
+fewer instructions we get and the fewer wavefronts each translates into the
+better. The bank conflicts that caused extra wavefronts are not an issue
+anymore at the cost of the wide loads when copying Bs into registers.
+
+Each scalar load instruction for `Bs` currently loads 32 floats, 16 of which
+are different (by the number of values `tCol` takes) with just one wavefront
+(broadcasting). So we're reaching a limit here in terms of wavefronts optimization per
+the load instruction. The two things that are still in our power though are:
+
+1. The arithmetic intensity: increasing the portion of the matrix C each thread
+   owns means less MIO pipe pressure per FFMA. Note, that we're limited here by
+   occupancy: at some point we'd run out of registers to issue enough warps
+   necessary to hide latency.
+2. The number of MIO instructions. Perhaps we could still rearrange the data,
+   so that we could use fewer, wide loads, while being bank-conflicts-free?
+
+We'll address both points in the last section.
+
+## Warptiling kernel (k40)
+
+The idea behind warptiling is somewhat convoluted, but it really boils down to
+the following observation. In k29 we've been able to resolve the bank conflicts
+by rearranging the elements of the matrix `B` in such a way that threads within
+one warp read the contiguous batch of elements. Since the elements are consecutive,
+we never go past 32 SMEM banks, so we get no conflicts. This comes at a cost
+of breaking the continuity for the within-thread looping index `iTN`. Instead
+the elements one thread reads are strided by `BN/TN`.
+
+This is not the only way to rearrange the elements of `Bs` in a conflict-free
+manner however. But doing so requires arranging the threads of a single warp in
+a 2D structure, which I call 'lanes tile' (Boehm calls this 'sub tile' in his
+code). Note, that we've kind of already been doing this with `tCol` takinig
+values from 0 to 15 for each warp, when loading from `Bs`. Consider how we load
+`As` and `Bs` in k28:
+
+```cpp
+const uint k = BN / TN;  // = 16
+...
+const uint tCol = threadIdx.x % k;  // [0, 15] within a warp
+const uint tRow = threadIdx.x / k;  // [i, i + 1] 
+...
+for (int iTM = 0; iTM < TM; ++iTM) {
+  regTM[iTM] = As[iDot * BM + tRow * TM + iTM];
+}
+for (int iTN = 0; iTN < TN; ++iTN) {
+  regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN];
+}
+```
+
+Within one warp `tRow` spans 2 consecutive values which are different for every
+warp, but `Bs` always takes the same range from 0 to 15. It's easy to see, why
+`Bs` is the only once causing issues here: for `As` we only load 2 elements
+within a single warp, accessing 2 banks. For `Bs` we load 16, and since they're
+strided with `TM`, they land on 4 banks. But k
 
 
-- The ultimate limit we should hit for an optimal kernel is the FMA pipeline.
-  For k29 it's at 74.42% utilization, suggesting another 25% duration cut should
-  be theoretically possible.
 
-> [!NOTE]
-> "Stall Not Selected" means that the warp was ready, but another warp was
-> selected instead. It's not really a stall. [Nvidia docs on
-> this](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#warp-stall-reasons)
 
 ## Conclusion
 
