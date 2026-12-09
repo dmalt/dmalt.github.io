@@ -1124,6 +1124,21 @@ for (int iDot = 0; iDot < BK; ++iDot) {
   // ... }
 ```
 
+> [!NOTE] Calculating the wavefronts.
+> As I quickly found out, it can be quite tricky.
+> Combination of the wide loads, broadcasting and bank conflicts
+> sometimes gives quite unpredictable results. To the best of my knowledge, for
+> the 128-bit loads it sums up to the following:
+>
+> 1. SMEM bandwidth is limited by 32 banks x 4 bytes = 128 bytes per
+>    wavefront. With the wide loads we request 16 bytes x 32 lanes = 512
+>    bytes, so the work is split into 4 quarter-warp stages.
+>    [This](https://forums.developer.nvidia.com/t/128-bit-access-bank-conflict/287039)
+>    NVIDIA forum discussion confirms it to an extent.
+> 2. Sometimes the wavefronts can be merged back together. We observed this for
+>    k25, for the `As` loads, where each lane accessed the same element
+>    resulting in 2 wavefronts in total. Spoiler: we'll see more of this down below.
+
 ### `As`
 
 First, for `regTM[iTM] = As[iDot * BM + tRow * TM + iTM];`. Each thread loads
@@ -1155,7 +1170,8 @@ banks 0-3 <- tCol 0, 4, 8, 12
 banks 8-11 <- tCol 1, 5, 9, 13
 banks 16-19 <- tCol 2, 6, 10, 14
 banks 24-27 <- tCol 3, 7, 11, 15
-banks 4-7, 12-15, 20-23, 28-31: unused (they hold iTN 4-7, read by the second LDS.128)
+
+banks 4-7, 12-15, 20-23, 28-31: unused; they hold iTN 4-7, read by the second LDS.128
 ```
 
 A bank delivers one float per wavefront, so this 4-way conflict alone means at
@@ -1311,7 +1327,7 @@ values from 0 to 15 for each warp, when loading from `Bs`. Consider how we load
 const uint k = BN / TN;  // = 16
 ...
 const uint tCol = threadIdx.x % k;  // [0, 15] within a warp
-const uint tRow = threadIdx.x / k;  // [i, i + 1] 
+const uint tRow = threadIdx.x / k;  // [i, i + 1]
 ...
 for (int iTM = 0; iTM < TM; ++iTM) {
   regTM[iTM] = As[iDot * BM + tRow * TM + iTM];
@@ -1326,9 +1342,6 @@ warp, but `Bs` always takes the same range from 0 to 15. It's easy to see, why
 `Bs` is the only once causing issues here: for `As` we only load 2 elements
 within a single warp, accessing 2 banks. For `Bs` we load 16, and since they're
 strided with `TM`, they land on 4 banks. But k
-
-
-
 
 ## Conclusion
 
