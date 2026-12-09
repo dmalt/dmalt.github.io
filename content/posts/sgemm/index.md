@@ -1125,19 +1125,25 @@ for (int iDot = 0; iDot < BK; ++iDot) {
 ```
 
 > [!NOTE] Calculating the wavefronts.
-> As I quickly found out, it can be quite tricky.
-> Combination of the wide loads, broadcasting and bank conflicts
+> As I quickly found out, it can be quite
+> tricky. Combination of the wide loads, broadcasting and bank conflicts
 > sometimes gives quite unpredictable results. To the best of my knowledge, for
 > the 128-bit loads it sums up to the following:
 >
-> 1. SMEM bandwidth is limited by 32 banks x 4 bytes = 128 bytes per
->    wavefront. With the wide loads we request 16 bytes x 32 lanes = 512
->    bytes, so the work is split into 4 quarter-warp stages.
+> 1. SMEM bandwidth is limited by 32 banks x 4 bytes = 128 bytes per wavefront.
+>    With the wide loads we request 16 bytes x 32 lanes = 512 bytes, so the
+>    work is split into 4 quarter-warp stages.
 >    [This](https://forums.developer.nvidia.com/t/128-bit-access-bank-conflict/287039)
 >    NVIDIA forum discussion confirms it to an extent.
 > 2. Sometimes the wavefronts can be merged back together. We observed this for
 >    k25, for the `As` loads, where each lane accessed the same element
->    resulting in 2 wavefronts in total. Spoiler: we'll see more of this down below.
+>    resulting in 2 wavefronts in total. Spoiler: we'll see more of this
+>    further down the line. Below are the merge rules that fit my observations
+>    (I've tried to confirm these with docs, but to no avail):
+>    1. Wavefronts can only be merged within half-warps, so one 128b load can
+>       result in 2 wavefronts at the minimum (the k25 2 wavefronts example)
+>    2. If a quarter-warp is already saturated at 128 bytes, the merge doesn't
+>       happen (see sections k28 and k40).
 
 ### `As`
 
@@ -1158,8 +1164,13 @@ per warp per K-step.
 
 Now, for `regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN];` we again have 16
 `LDS.U.128` instructions per K-step, but they are not broadcasts: `tCol` is the
-fast index, so the 16 values of `tCol` ask for 16 different `float4`s (the second
-`tRow` asks for the same ones). We saw for k27 that for a fixed `iTN` this index
+fast index, so the 16 values of `tCol` ask for 16 different `float4`'s (the second
+`tRow` asks for the same ones).
+
+Following the 4-stages model, the baseline for each of these instructions is 4
+wavefronts.
+
+We saw for k27 that for a fixed `iTN` this index
 taps into only 4 different banks. A wide load reads 4 consecutive `iTN` at once,
 so each of those 4 banks widens into a group of 4 neighbouring banks, 16 banks in
 total. We ask each of these banks for 4 different floats, one for each of the 4
