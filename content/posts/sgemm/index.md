@@ -1153,12 +1153,11 @@ it's `8 * 2 = 16` instructions per K-step. Within one
 instruction, the 16 lanes of one `tRow` all read the same `float4` (a
 broadcast), and the other 16 lanes read another `float4` 8 floats further.
 That's 8 different floats in 8 different banks per one issued `LDS.U.128`, so
-one wavefront should be enough. But we saw in k25 that a broadcast `LDS.128`
-resolves into 2 wavefronts (the reason being unclear, but others also report
-it, see [here](https://feldmann.nyc/blog/smem-microbenchmarks) and
+one wavefront should be enough. A broadcast `LDS.128`
+resolves into 2 wavefronts (our empirical rule, but others also report it, see
+[here](https://feldmann.nyc/blog/smem-microbenchmarks) and
 [here](https://stackoverflow.com/questions/79972685/how-to-calculate-wavefronts-when-broadcasting)),
-so let's assume it takes 2 wavefronts as well. That's `16 * 2 = 32` wavefronts
-per warp per K-step.
+giving `16 * 2 = 32` wavefronts per warp per K-step.
 
 ### `Bs`
 
@@ -1168,39 +1167,20 @@ fast index, so the 16 values of `tCol` ask for 16 different `float4`'s (the seco
 `tRow` asks for the same ones).
 
 Following the 4-stages model, the baseline for each of these instructions is 4
-wavefronts.
+wavefronts. Each quarter-warp asks for 8 `float4`'s, but those live on the
+conflicting banks: `(tCol * 8) % 32 = 8 * (tCol % 4)`, so for `tCol = 0..7` we get
+a 2-way conflict. So for the 4 quarter-warps we get 8 wavefronts, 4 of which are due
+to the bank conflicts (note, each quarter-warp is saturated: `8 * float4 = 128 bytes`,
+so by our empirical rule the merge shouldn't happen). So in total, for 16 `LDS.U.128`
+we should get `16 * 8 = 128` wavefronts.
 
-We saw for k27 that for a fixed `iTN` this index
-taps into only 4 different banks. A wide load reads 4 consecutive `iTN` at once,
-so each of those 4 banks widens into a group of 4 neighbouring banks, 16 banks in
-total. We ask each of these banks for 4 different floats, one for each of the 4
-`tCol`s that land in it:
-
-```txt
-banks 0-3 <- tCol 0, 4, 8, 12
-banks 8-11 <- tCol 1, 5, 9, 13
-banks 16-19 <- tCol 2, 6, 10, 14
-banks 24-27 <- tCol 3, 7, 11, 15
-
-banks 4-7, 12-15, 20-23, 28-31: unused; they hold iTN 4-7, read by the second LDS.128
-```
-
-A bank delivers one float per wavefront, so this 4-way conflict alone means at
-least 4 wavefronts per instruction. For `As`, `LDS.U.128` cost twice the bank
-minimum (2 instead of 1), so let's assume the same here: 8 wavefronts per
-instruction, and `16 * 8 = 128` wavefronts per warp per K-step. Blog
-[post](https://feldmann.nyc/blog/smem-microbenchmarks) already mentioned a few
-paragraphs above reports both effects, albeit on a different GPU:
-
-- when accessing the same item from different lanes in a warp a multicast takes place
-- broadcasts with 128-bit wide loads result in a 2x slowdown
-
-In total, we get 32 + 128 = 160 wavefronts per warp per K-step. With
-4096^2 / 64 / 32 = 8192 warps and K / BK = 512 K-steps that's
-160 x 512 x 8192 = 671088640 -- exactly the measured number, which confirms both
-assumptions. NCU counts 4 of the 8 `Bs` wavefronts per instruction as bank
-conflicts: `4 * 16 * 512 * 8192 = 268435456`, exactly the reported number of
-shared-load bank conflicts. Those are what we're going after next.
+In total, we get 32 + 128 = 160 wavefronts per warp per K-step. With 4096^2 /
+64 / 32 = 8192 warps and K / BK = 512 K-steps that's 160 x 512 x 8192 =
+671088640 -- exactly the measured number, which confirms both assumptions. NCU
+counts 4 of the 8 `Bs` wavefronts per instruction as bank conflicts: `4 * 16 *
+512 * 8192 = 268435456`, exactly the reported number of shared-load bank
+conflicts in the 'Memory Workload Analysis' section. Those are what we're going
+after next.
 
 One important observation from this math: a wavefront reads at most 32 floats,
 one per bank. So when a warp needs 32 different floats from 32 different banks,
