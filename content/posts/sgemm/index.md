@@ -75,7 +75,7 @@ for someone who's learning:
   among each other
 - with all the data gathered in one place and easy to navigate to, it makes
   discoverability much less of an issue, which is a huge deal for someone who's
-  learning what tools and techniques are available for the first time.
+  learning what tools and techniques are available.
 
 Below is the code I used in the Colab notebook to run the profiler.
 
