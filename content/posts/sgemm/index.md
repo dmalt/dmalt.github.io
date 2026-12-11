@@ -1143,7 +1143,7 @@ for (int iDot = 0; iDot < BK; ++iDot) {
 >    1. Wavefronts can only be merged within half-warps, so one 128b load can
 >       result in 2 wavefronts at the minimum (the k25 2 wavefronts example)
 >    2. If a quarter-warp is already saturated at 128 bytes, the merge doesn't
->       happen (see sections k28 and k40).
+>       happen (see sections [k28](k28) and [k40](k40)).
 
 ### `As`
 
@@ -1342,7 +1342,6 @@ same range from 0 to 15, resulting in a 2-way bank conflict per quarter-warp.
 This only happens because the strided access goes beyond the 32 banks, so let's
 just shrink it!
 
-
 > [!IMPORTANT] Warp tile.
 > We define a **warp tile** as a footprint of a single warp in the input arrays.
 
@@ -1404,21 +1403,22 @@ wide loads we only need the blocks of 4 elements to be contiguous, but these blo
 can be split. The final schema for `Bs` looks like this:
 
 ```cpp
-const uint LN = 4;                         // the width of the lane tile
-const uint TN = 8;                         // width of the thread tile
-const uint WN = LN * TN;                   // number of columns in a single warptile
-const uint wN = BN / WN;                   // how many warptiles we have along N; = 128 / 32 = 4
-const uint iWarp = threadIdx.x / 32;       // linear warp index
-const uint iWarpThread = threadIdx.x % 32; // index of a thread in a warp
-const uint wCol = iWarp % wN;              // warptile column
-const uint lCol = iWarpThread % LN;        // column of a thread in a lane tile
+const uint LN = 4;                  // the width of the lane tile
+const uint TN = 8;                  // width of the thread tile
+const uint WN = LN * TN;            // num of columns in a warptile
+const uint wN = BN / WN;            // num warptiles in a blocktile
+const uint iW = threadIdx.x / 32;   // linear warp index
+const uint iwT = threadIdx.x % 32;  // index of a thread in a warp
+const uint wCol = iW % wN;          // warptile column
+const uint lCol = iwT % LN;         // column of a thread in a lane tile
 
-const uint LS = 4;                         // load stride; how many elements LDS.U.128 loads
-const uint ltN = TN / LS;                  // num of lane tiles in a warp tile along N;
+const uint LS = 4;         // load stride for LDS.U.128
+const uint ltN = TN / LS;  // num of lane tiles in a warp tile along N;
 ...
-for (int ltCol = 0; ltCol < ltN; ++ltCol) { // lane tile column
+for (int ltCol = 0; ltCol < ltN; ++ltCol) {
   for (int i = 0; i < LS; ++i) {
-    regTN[ltCol * LS + i] = Bs[iDot * BN + wCol * WN + ltCol * LS * LN + lCol * LS + i];
+    int col = wCol * WN + ltCol * LS * LN + lCol * LS + i;
+    regTN[ltCol * LS + i] = Bs[iDot * BN + col];
   }
 }
 ```
@@ -1431,6 +1431,112 @@ iterates over the contiguous 4-element blocks. Its iterator `ltCol` indexes into
 their `float4`s. This unties our hands for setting `TN` to any multiple of 4.
 
 ![k40 Bs banks, strided float4 blocks](assets/k40_bs.svg)
+
+### Warptiling kernel metrics analysis
+
+#### k40
+
+Implementing the ideas above gives us the k40 kernel. The duration compared to
+k29 is -9.34% (56.46 ms vs 62.28 ms). We also see that Stall MIO Throttle has
+sunk to the 7th place in the Warp State Statistics leaderboard with a 50%
+decrease in the stall cycles (0.64 vs 1.3 for k29):
+
+![k40 warp stalls](assets/k40_warp_stalls.png)
+
+Looking at the **Memory Workload Analysis** we see a 60% decrease in the requests
+count (134,217,728 vs 335,544,320), while the number of wavefronts stayed the
+same (402653184). An exact drop of 60% is what's expected here: in k29 we loaded
+`TM=8` elements of `As` with 2 `LDS.U.128` instructions plus `TN=8` elements of `Bs`
+with 8 `LDS.U` instructions, 10 instructions in total, while for k40 it's the same 2
+instructions for `As` + another 2 `LDS.U.128` instructions for `Bs`, or 10 vs 4.
+
+The unchanged wavefront count is also expected here. Notice, however, that for the
+first time the optimization came not from optimizing the wavefronts, but just
+from the instruction counts! This goes in line with what we've discussed before
+regarding the MIO pipe optimization.
+
+One more thing to notice is that **Warp Cycles Per Issued Instruction**
+slightly increased: 8.39 (+3.93%). Together with the 12.63% total instructions
+drop, as reported by the **Instruction Statistics -> Executed Instructions** we
+can conclude that the performance improvement stems from having significantly fewer
+instructions, each of which is slightly more expensive.
+
+#### k41
+
+But let's digress a little. Before doing warptiling, Boehm runs the autotuning
+kernel to see which metaparameters best fit his hardware. I skipped this step:
+it's expensive to run and doesn't teach you much. However, I still wanted to
+compare my warptiling implementation to Boehm's to see if they are equivalent.
+In effect, this boiled down to increasing the block tile width `BK` from 8 to 16.
+
+It's not the only change that distinguishes k40 from Boehm's k10, but I wanted to
+stack them piecemeal, to see what each one buys. Another difference is the
+increased thread tile width from 8 to 16, more on it below.
+
+Looking at the metrics, we could also convince ourselves that this change makes
+sense. From the k40 warp stalls figure we see that the third place is now
+occupied by the **Long Scoreboard**, which means stalls on the global memory
+access. An easy way we could try to handle this without affecting a lot of
+other things is increasing the block tile width `BK`: we issue
+more `LDG` instructions to the global memory before each `__syncthreads()`, so we're
+able to hide more of the latency.
+
+Let's look at the metrics for k41. Compared to k40 the duration actually increased
+a little: it's at 56.77 ms vs 56.46 ms for k40. So the change didn't translate into
+any significant improvement. However, looking at the **Warp State Statistics** we
+see that **Stall Long Scoreboard** and **Stall Barrier** both improved:
+
+![k41 warp stalls](assets/k41_warp_stalls.png)
+
+At the same time, the number of issued instructions (**Instruction Statistics
+-> Executed Instructions**) and **Warp Cycles Per Issued Instruction** stayed
+roughly the same: -1.46% and +2.01% respectively, which agrees with the lack of
+gains.
+
+Let's note that **Stall MIO Throttle** is again the top actionable stall. It's only
+surpassed by:
+
+- **Stall Not Selected** -- not really a stall, as we've discussed a few times
+  at this point
+- **Stall Math Pipe Throttle** -- the pipe that should be utilized to the max
+- **Stall Wait** -- in our case it's 'waiting for the results from the math
+  pipe', so same
+- **Selected** -- also not a stall
+
+So again, **MIO Throttle** is the target.
+
+### k42
+
+Now let's come back to the two points we've concluded section [k29](#k29) with:
+
+1. The arithmetic intensity: increasing the portion of the matrix C each thread
+   owns means less MIO pipe pressure per FFMA. Note, that we're limited here by
+   occupancy: at some point we'd run out of registers to issue enough warps
+   necessary to hide latency.
+2. The number of MIO instructions. Perhaps we could still rearrange the data,
+   so that we could use fewer, wide loads, while being bank-conflicts-free?
+
+The second one we addressed with the warptiling idea. Time to address the first.
+The change here is something we've mentioned already: it's the second difference
+from Boehm's warptiling kernel: increasing the thread tile size.
+
+We already know that increasing the arithmetic intensity is good for this
+kernel. The limit is obviously the occupancy: ultimately the more work each
+warp does, the fewer warps we can issue, but that relationship is a step function,
+so there's some room for improvement within the flat regions.
+
+Concretely, the change is increasing the thread tile width, `TN` from 8 to 16.
+The reason this is especially helpful in our case is that in our warptile for every
+`WM + WN` elements loaded we do `WM * WN` math operations, so optimizing the arithmetic
+intensity is essentially maximizing the area of the warptile divided by its perimeter.
+If the area is fixed (or limited by the available registers, let's say), the
+smallest perimeter is achieved for a square. So, because our lane tile is 8 x 4,
+the warptile is `8 * TM x 4 * TN` so for k40 and k41 it's 64 x 32, and doubling
+`TN` makes it square.
+
+Doubling `TM` instead would of course also increase the arithmetic intensity, but
+not as much: making the warptile square is the most efficient way to do it.
+
 
 ## Conclusion
 
@@ -1464,8 +1570,5 @@ their `float4`s. This unties our hands for setting `TN` to any multiple of 4.
 
 ## References
 
-[Nvidia ref](https://developer.nvidia.com/blog/analysis-driven-optimization-preparing-for-analysis-with-nvidia-nsight-compute-part-1/)
-
-```
-
-```
+1. [Boehm's blog post](https://siboehm.com/articles/22/CUDA-MMM)
+2. [Analysis-driven optimization post by NVIDIA](https://developer.nvidia.com/blog/analysis-driven-optimization-preparing-for-analysis-with-nvidia-nsight-compute-part-1/)
