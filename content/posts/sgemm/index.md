@@ -1062,7 +1062,7 @@ Throttle remains the main warp stalling factor:
 
 ![k27 warp stalls](assets/k27_warp_stalls.png)
 
-## SMEM and GMEM optimization kernel: less of an issue than it appears
+## SMEM and GMEM optimization kernel: less of an issue than it appears {#k28}
 
 The next kernel in the ladder aims to optimize the memory access by manually
 forcing those wide loads that we already saw the compiler using when the conditions
@@ -1187,7 +1187,7 @@ one per bank. So when a warp needs 32 different floats from 32 different banks,
 a scalar `LDS` already gets them in one wavefront, and vectorization can't
 reduce the number of wavefronts, only the number of instructions.
 
-## Topple the throttle
+## Topple the throttle {#k29}
 
 Solving the bank conflicts didn't do much for Boehm apart from making the
 kernels slower on his A6000. In my experiments on a T4, however, resolving the
@@ -1297,22 +1297,26 @@ the load instruction. The two things that are still in our power though are:
 
 We'll address both points in the last section.
 
-## Warptiling kernel (k40)
+## Warptiling kernel (k40) {#k40}
+
+### Warptiling idea
 
 The idea behind warptiling is somewhat convoluted, but it really boils down to
-the following observation. In k29 we've been able to resolve the bank conflicts
-by rearranging the elements of the matrix `B` in such a way that threads within
-one warp read the contiguous batch of elements. Since the elements are consecutive,
-we never go past 32 SMEM banks, so we get no conflicts. This comes at a cost
-of breaking the continuity for the within-thread looping index `iTN`. Instead
-the elements one thread reads are strided by `BN/TN`.
+the following observation.
+
+In k29 we've been able to resolve the bank conflicts by rearranging the
+elements of the matrix `B` in such a way that threads within one warp read the
+contiguous batch of elements. Since the elements are consecutive, we never go
+past 32 SMEM banks, so we get no conflicts. This comes at a cost of breaking
+the continuity for the within-thread looping index `iTN`. Instead one thread
+accesses the elements strided by `BN/TN`.
 
 This is not the only way to rearrange the elements of `Bs` in a conflict-free
-manner however. But doing so requires arranging the threads of a single warp in
-a 2D structure, which I call 'lanes tile' (Boehm calls this 'sub tile' in his
-code). Note, that we've kind of already been doing this with `tCol` takinig
-values from 0 to 15 for each warp, when loading from `Bs`. Consider how we load
-`As` and `Bs` in k28:
+manner. But doing so requires arranging the threads of a single warp in
+a 2D structure, which I call the 'lane tile' (Boehm calls this 'sub tile' in his
+code). Note, that we've kind of already been doing this with `tCol` taking
+values from 0 to 15 for each warp, when loading from `Bs`. Let's revisit
+how we load `Bs` in k28:
 
 ```cpp
 const uint k = BN / TN;  // = 16
@@ -1320,19 +1324,113 @@ const uint k = BN / TN;  // = 16
 const uint tCol = threadIdx.x % k;  // [0, 15] within a warp
 const uint tRow = threadIdx.x / k;  // [i, i + 1]
 ...
-for (int iTM = 0; iTM < TM; ++iTM) {
-  regTM[iTM] = As[iDot * BM + tRow * TM + iTM];
-}
 for (int iTN = 0; iTN < TN; ++iTN) {
   regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN];
 }
 ```
 
-Within one warp `tRow` spans 2 consecutive values which are different for every
-warp, but `Bs` always takes the same range from 0 to 15. It's easy to see, why
-`Bs` is the only once causing issues here: for `As` we only load 2 elements
-within a single warp, accessing 2 banks. For `Bs` we load 16, and since they're
-strided with `TM`, they land on 4 banks. But k
+And here's a visual representation of accessing `Bs` with a quarter-warp. The
+two rows represent a single row of `Bs` wrapped by 32 elements to highlight
+what lands on the same banks. Color-coded are the thread-tiles: each
+round-corner colored rectangle represents the `TN=8` elements loaded from SMEM
+by a single thread in blocks of 4.
+
+![k28 Bs banks, one quarter-warp](assets/k28_bs.svg)
+
+As we've discussed in [k28](#k28), `tCol` indexing into `Bs` always takes the
+same range from 0 to 15, resulting in a 2-way bank conflict per quarter-warp.
+This only happens because the strided access goes beyond the 32 banks, so let's
+just shrink it!
+
+
+> [!IMPORTANT] Warp tile.
+> We define a **warp tile** as a footprint of a single warp in the input arrays.
+
+> [!IMPORTANT] Thread tile.
+> We define a **thread tile** as a footprint of the elements accessed in the
+> input matrices by a single thread. Thread tile is a subset of the warptile
+> elements.
+
+> [!IMPORTANT] Lane tile.
+> A 2D arrangement of the threads in one warp. Doesn't match the definitions
+> of the thread tile and the warp tile since it's not a footprint.
+
+One way to do it is by expanding the thread tile. We could grow `TN` from 8 to 32 to
+compensate for shrinking the `tCol` range. But this is not what we're after here!
+
+We don't want to alter the size of the thread tile. What we want instead is to
+split the loads of the `BN/TN=16` `float4`s between multiple warps, so that
+inside each warp we only load 4 of those `float4`s.
+
+It means organizing the thread block in a 2D warptile grid. 2D because when we arrange
+warp threads in a 8 x 4 tile, a footprint of a single warp is also 2D -- this is what
+we call 'warptile' -- and these warptiles pave the entire thread block.
+
+Below's the indexing code for loading `Bs` in this warp-aware fashion. Let's
+omit `As` for simplicity.
+
+```cpp
+const uint LN = 4;                         // the width of the lane tile
+const uint TN = 8;                         // width of the thread tile
+const uint WN = LN * TN;                   // number of columns in a single warptile
+const uint wN = BN / WN;                   // how many warptiles we have along N; = 128 / 32 = 4
+const uint iWarp = threadIdx.x / 32;       // linear warp index
+const uint iWarpThread = threadIdx.x % 32; // index of a thread in a warp
+const uint wCol = iWarp % wN;              // warptile column
+const uint lCol = iWarpThread % LN;        // column of a thread in a lane tile
+...
+for (int iTN = 0; iTN < TN; ++iTN) {
+  regTN[iTN] = Bs[iDot * BN + wCol * WN + lCol * TN + iTN];
+}
+```
+
+We see that what was `tCol` became now `wCol * LN + lCol`. This extra level of control
+over what threads run together as parts of one warp is the whole trick. We now have
+a way to explicitly define what each warp reads, thereby avoiding the bank conflicts.
+
+![Bs banks, tCol split across warps](assets/k40_naive_bs.svg)
+
+There's one little adjustment though to arrive at the final warptiling
+formulation. What we have right now for `Bs` is the contiguous `iTN` loop,
+which after the compiler optimizations for `TN=8` should result in two
+`LDS.U.128` loads. If we were to change `TN` to, let's say, 16, we would have
+to further shrink the what's-formerly-known-as-`tCol` range to avoid the bank
+conflicts: `LN` would become 2 and the lane tile would become 16 x 2. You can see
+how this is not ideal: the lane tile shape and the thread tile shape define the memory
+access patterns and having them coupled limits the setups we can have.
+
+An answer to that is making the thread tile non-contiguous! Indeed, for the
+wide loads we only need the blocks of 4 elements to be contiguous, but these blocks
+can be split. The final schema for `Bs` looks like this:
+
+```cpp
+const uint LN = 4;                         // the width of the lane tile
+const uint TN = 8;                         // width of the thread tile
+const uint WN = LN * TN;                   // number of columns in a single warptile
+const uint wN = BN / WN;                   // how many warptiles we have along N; = 128 / 32 = 4
+const uint iWarp = threadIdx.x / 32;       // linear warp index
+const uint iWarpThread = threadIdx.x % 32; // index of a thread in a warp
+const uint wCol = iWarp % wN;              // warptile column
+const uint lCol = iWarpThread % LN;        // column of a thread in a lane tile
+
+const uint LS = 4;                         // load stride; how many elements LDS.U.128 loads
+const uint ltN = TN / LS;                  // num of lane tiles in a warp tile along N;
+...
+for (int ltCol = 0; ltCol < ltN; ++ltCol) { // lane tile column
+  for (int i = 0; i < LS; ++i) {
+    regTN[ltCol * LS + i] = Bs[iDot * BN + wCol * WN + ltCol * LS * LN + lCol * LS + i];
+  }
+}
+```
+
+The inner loop `for (int i = 0; i < LS; ++i) {...}` reads the elements in
+blocks of 4 and should be compressed into a single `LDS.U.128` instruction by
+the compiler. The outer loop `for (int ltCol = 0; ltCol < ltN; ++ltCol) {...}`
+iterates over the contiguous 4-element blocks. Its iterator `ltCol` indexes into
+`Bs` with a stride `LS * LN` to give room for all the columns of the lane tile to load
+their `float4`s. This unties our hands for setting `TN` to any multiple of 4.
+
+![k40 Bs banks, strided float4 blocks](assets/k40_bs.svg)
 
 ## Conclusion
 
