@@ -5,34 +5,7 @@ draft: false
 showTableOfContents: true
 ---
 
-## The what and why
-
-<!-- Recently I embarked on a journey of learning the ins and outs of the ML models -->
-<!-- machinery. One corner of it that specifically drew my attention is CUDA -->
-<!-- programming -- tooling that powers those fast matrix multiplications that make -->
-<!-- modern AI possible in the first place. And since I think the best way to -->
-<!-- learn a thing is to build it yourself, I decided to lockstep [Boehm's excellent -->
-<!-- worklog](https://siboehm.com/articles/22/CUDA-MMM) on coding a matrix -->
-<!-- multiplication kernel performing at about 98% of cuBLAS. -->
-
-This post is my account of re-implementing a large chunk of the ladder, but more in
-the
-[analysis-driven](https://developer.nvidia.com/blog/analysis-driven-optimization-preparing-for-analysis-with-nvidia-nsight-compute-part-1/)
-fashion: I profile each intermediate kernel to see if the numbers pave the
-same path as the original worklog suggests, while learning the tooling in the process.
-
-In the end, I reach 98% of cuBLAS performance, same order as Boehm's 94% albeit
-with a different kernel (makes sense, I use a T4 GPU vs Boehm's A6000). Most
-importantly though, using the profiler revealed that the textbook story about
-the data locality and optimizing the off-chip memory usage appears to be
-over-simplified and somewhat misleading: the L1 cache absorbs most of the hit
-for the DRAM access, and the real story behind some of the performance gains
-actually involves the on-chip optimizations.
-
-More generally, I once again confirmed for myself that closing the feedback
-loop with the proper tooling when doing the performance optimizations is very
-important and sometimes the story we tell ourselves about how something works
-can lead us astray.
+{{< katex >}}
 
 ## The setup: Colab + local profiling info analysis
 
@@ -76,46 +49,6 @@ for someone who's learning:
 - with all the data gathered in one place and easy to navigate to, it makes
   discoverability much less of an issue, which is a huge deal for someone who's
   learning what tools and techniques are available.
-
-Below is the code I used in the Colab notebook to run the profiler.
-
-Cloning and building the repo:
-
-```sh
-%%bash
-
-rm -rf sgemm
-git clone https://github.com/dmalt/SGEMM_CUDA.git sgemm && cd sgemm
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_FLAGS="--generate-line-info"
-cmake --build build --parallel
-```
-
-Notice the `--generate-line-info` flag -- we need it to tie the CUDA kernel
-code lines to the generated assembly for the later analysis.
-
-Then run the following to profile the kernels:
-
-```sh
-# Running the profiler
-while read -r id name; do
-  echo "-------- $id $name ------- "
-  ncu --set full \
-      -o "k${id}_full" --force-overwrite \
-      --kernel-name "regex:${name}" \
-      --launch-skip 10 --launch-count 1 \
-      ./sgemm/build/sgemm "$id"
-done <<'EOF'
-21 sgemm_naive_dmalt
-23 sgemm_coalesce_dmalt
-25 sgemm_shared_mem_block_dmalt
-26 sgemm1DBlocktilingDmalt
-27 sgemm2DBlocktilingDmalt
-28 sgemmVectorizeDmalt
-29 sgemmResolveBankConflictsDmalt
-EOF
-
-zip reports.zip k*_full.ncu-rep
-```
 
 ## The naive kernel: diagnosing memory coalescing issues with sectors/request
 
@@ -1297,7 +1230,7 @@ the load instruction. The two things that are still in our power though are:
 
 We'll address both points in the last section.
 
-## Warptiling kernel (k40) {#k40}
+## Warptiling kernel (k40, k41, k42) {#k40}
 
 ### Warptiling idea
 
@@ -1505,7 +1438,7 @@ surpassed by:
 
 So again, **MIO Throttle** is the target.
 
-### k42
+### k42 {#k42}
 
 Now let's come back to the two points we've concluded section [k29](#k29) with:
 
@@ -1537,6 +1470,149 @@ the warptile is `8 * TM x 4 * TN` so for k40 and k41 it's 64 x 32, and doubling
 Doubling `TM` instead would of course also increase the arithmetic intensity, but
 not as much: making the warptile square is the most efficient way to do it.
 
+Kernel `k42` is exactly this idea: bumping `TN` to 16 to get a warptile that's
+twice as large and square at 64 x 64 elements.
+
+Let's now see how it performs. The duration for `k42` is at 54.10 ms, which is
+4.7% faster than `k41` and almost the same as Boehm's `k10`, which sits at 53.97 ms.
+
+From the **Compute Workload Analysis/Pipe Utilization** we see that the speedup
+roughly matches the increase in the math pipe utilization: it's 85% vs 81.43%
+for `k41`, which is a 4.4% improvement (see below, `k42` - blue, `k41` -
+green).
+
+![k42 pipe utilization](./assets/k42_pipe_utilization.png)
+
+More math pipe utilization was the whole point of increasing the arithmetic
+intensity of course.
+
+Can we convince ourselves that a 4.4% improvement here is what's to be expected?
+Let's count how many cycles we need at the bare minimum to do the required
+maths. The total number of FMAs necessary for the \(4096 \times 4096\)
+matrices' SGEMM is \(4096^3 + 4096^2\). We do these [FMAs in
+parallel](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#throughput-of-native-arithmetic-instructions)
+of course:
+
+$$
+(4096^3 + 4096^2) / (\underbrace{40}_{\text{SMs}} \times \underbrace{64}_{\text{FMA capacity per SM per cycle}}) = 26.85M
+$$
+
+This is the absolute minimum number of cycles necessary for the SGEMM kernel to
+complete. But the measured number of cycles for `k41` is 32.7M, giving a delta
+of \(32.7 - 26.85 = 5.85M\). Most of these extra cycles have to come from
+waiting on the data to arrive: MIO throttle or the in-flight shared memory
+requests.
+
+Now, increasing the warptile size in effect means that instead of having 4 wide
+loads (`TM + TN = 8 + 8`) per 64 FMAs (`TM * TN = 8 * 8`) we now have 6
+`LDS.U.128` per 128 FMAs, so per single FMA the decrease in `LDS`
+instructions is 25%. If we assume that most of the 5.85M non-FMA cycles come
+from the shared memory accesses, we'd get the overall speedup of
+\(5.85 \cdot 0.25 / 32.7 = 4.5\%\).
+
+Now, could we increase the warptile size even further for even bigger gains? No,
+because of the 255 registers / thread
+[limitation](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-table-memory-information-per-compute-capability):
+`k42` uses 167 registers/thread with \(8 \cdot 16 = 128\) registers taken for
+accumulating the results of the outer products and doubling the warptile
+once more would require at least \(16 \cdot 16 = 256\) registers.
+
+One last thing to say about `k42`. Looking at the **Warp State
+Statistics/Warp Cycles Per Issued Instruction** we see that it dropped to 6.14
+cycles compared to 8.56 for `k41` - by 28.28%. This might seem like an
+improvement but in reality it's not, because for `k42` the drop in stalls is
+caused by the decrease in occupancy: 37% vs 50% for `k41`. The reason behind this
+is very simple: we now have fewer active warps, so naturally they clash less.
+
+## cuBLAS kernel
+
+To finish things off, let's take a look at the metrics for the actual cuBLAS kernel,
+to see what the (almost) optimal kernel's metrics look like.
+First, its duration is 47.53 ms with an FMA pipe utilization of 96.59%:
+
+![k0 pipes utilization](./assets/k0_pipes_utilization.png)
+
+The total number of cycles for this kernel is 27.38M, which is only
+\(27.38 - 26.85 = 0.53M\) cycles above the absolute minimum.
+
+The **Warp State Statistics** section shows that the number of **Warp Cycles
+Per Issued Instruction** is at 6.88. It approaches the value for `k42` (6.14 cycles)
+while being at the same occupancy as `k41` (50%), suggesting that the instructions
+are packed for the scheduler in a much more efficient manner.
+
+And the **Warp Stall** graph for the cuBLAS kernel looks as follows:
+
+![k0 warp stalls](./assets/k0_warp_stalls.png)
+
+The MIO Throttle on the figure above sits at a mere 0.12 cycles.
+
+Finally, looking at the **Memory Workload Analysis/Memory Tables** we see that
+the number of requests to the shared memory matches that of `k41` at 135M (vs
+100M for `k42`), but that results in far fewer wavefronts: 269M (vs 402M for
+`k41` and 335M for `k42`). This suggests two things:s 
+
+1. The warptile for the cuBLAS kernel is likely the same size as for `k41` (the
+   same number of requests to the shared memory)
+2. There's likely some optimization on top resulting in a better memory access pattern.
+
+What techniques does cuBLAS rely on to make its kernel faster? I've analyzed
+and annotated the SASS for the cuBLAS kernel with Claude. Here's the important
+part:
+
+```asm
+// iDot = 3: compute with R96-R103 (A) and R112-R119 (B)
+FFMA R1, R96, R112, R1
+LDS.U.128 R88, [R76+0x800]     // A for iDot = 4
+FFMA R0, R96, R113, R0
+FFMA R9, R97, R112, R9
+LDS.U.128 R104, [R77+0x440]    // B for iDot = 4
+FFMA R8, R97, R113, R8
+FFMA R17, R98, R112, R17
+LDS.U.128 R92, [R76+0x880]     // A for iDot = 4
+FFMA R16, R98, R113, R16
+FFMA R25, R99, R112, R25
+LDS.U.128 R108, [R77+0x480]    // B for iDot = 4
+FFMA R24, R99, R113, R24
+// ... 55 more FFMAs, no loads ...
+FFMA R6, R96, R119, R6
+
+// iDot = 4: the register sets swap roles
+FFMA R1, R88, R104, R1
+LDS.U.128 R96, [R76+0xa00]     // A for iDot = 5
+```
+
+Two things to notice. First, `FFMA` instructions are interleaved with the `LDS`
+ones. I've briefly mentioned earlier the [NVIDIA
+doc](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#throughput-of-native-arithmetic-instructions)
+pointing out that on T4 the FMA capacity per SM is at 64 FMAs/cycle. Each SM on T4
+has 4 subprocessors working in parallel, so the supply is
+\(4 \times 32 = 128\), meaning that each FMA takes 2 cycles to process. So we
+must make use of the free cycles to gain efficiency.
+
+Second, to enable such interleaving cuBLAS uses double buffering. Let's look at
+the first two instructions for `iDot = 3`:
+
+```asm
+FFMA R1, R96, R112, R1
+LDS.U.128 R88, [R76+0x800]     // A for iDot = 4
+```
+
+For `FFMA` we use registers `R96, R112, R1`, while the `LDS` loads into `R88`.
+And then when we start the instructions for `iDot = 4`, the registers swap: we
+use `R88, R104, R1` for `FFMA` with the data already preloaded on the previous
+iteration, while loading into `R96`.
+
+```asm
+FFMA R1, R88, R104, R1
+LDS.U.128 R96, [R76+0xa00]     // A for iDot = 5
+```
+
+The same double buffering tactic is used for the global memory loads, which I'm not
+showing here for brevity.
+
+To conclude, the cuBLAS kernel has the same warptile structure as `k40/k41`
+while being about 16% faster and the gain comes from carefully arranging the
+loads so that they don't compete with the FMAs for the scheduler's attention.
 
 ## Conclusion
 
