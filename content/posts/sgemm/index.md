@@ -338,13 +338,14 @@ Well, it still does! The shared memory blocking kernel is about 40% faster: the
 duration shrinks from 472.08ms to 331.04ms, so it's not insignificant. What the
 hell? Let's check the metrics.
 
-### Global memory access patterns are not the issue
+### Bad GMEM read pattern?
 
-First, from the **Warp State Statistics** we see that the limiting factor is not
-**Stall LG Throttle** anymore. Instead it's **Stall MIO Throttle** at 26.73 cycles
-(MIO is the pipeline concerning the shared memory among other things). **Warp
-Cycles Per Issued Instruction** also worsened to 41.30 cycles. So for the warps stalls
-we went from 10.9/19.89 (LG) to 26.73/41.30 (MIO) cycles -- much worse!
+First, from the **Warp State Statistics** we see that the limiting factor is
+not **Stall LG Throttle** anymore. Instead it's **Stall MIO Throttle** at 26.73
+cycles (MIO is the pipeline concerning the shared memory among other things).
+**Warp Cycles Per Issued Instruction** also worsened to 41.30 cycles. So for
+the warps stalls we went from 10.9/19.89 (LG) to 26.73/41.30 (MIO) cycles --
+much worse!
 
 On the other hand, we see that the total number of instructions went down from
 17.7G to 6G suggesting that we're doing less work now - almost 3-fold.
@@ -362,7 +363,7 @@ We already know that L1 and Shared memory are effectively the same thing, and
 the number of requests went down from 4.3G to 2.68G. Provided that we already
 know that the global memory traffic is not the issue, that must be it!
 
-### SMEM instructions in SASS
+### SMEM SASS instructions
 
 Let's try to calculate naively how many SMEM requests our kernel needs for a
 `4096x4096` matrix multiplication. First, the inner loop is 4096 iterations,
