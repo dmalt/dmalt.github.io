@@ -11,46 +11,46 @@ showTableOfContents: true
 
 _Colab + local profiling info analysis._
 
-To climb the ladder I used the following setup:
+To climb the ladder I used a completely free cloud setup, based on Google
+Colab. Luckily, Colab gives access to the kernels' profiling information -- not
+all platforms do. For those interested in following along, all the code for
+this post lives in my [GitHub
+repo](https://github.com/dmalt/cuda-sgemm-ladder).
 
-- Clone Boehm's repo, code my kernels alongside his, use his harness to
-  evaluate
-- Use Google Colab for the GPU access:
-  - It's free
-  - It adds the profiling information (not all platforms do)
-- The GPU I used on Colab is one of the default ones: Nvidia T4
-- For the profiling info analysis I used a split setup:
-  - run the NCU profiler on the Colab cloud machine
-  - download the profiler's reports
-  - analyze them locally using the NCU UI
+For profiling the kernels I started with the CLI version of [NVIDIA's Nsight
+Compute (NCU)
+profiler](https://developer.nvidia.com/tools-overview/nsight-compute/get-started),
+because I live in the terminal. That was a mistake: NCU has hundreds of metrics
+and when you don't know what to look for, the discoverability that the GUI
+provides becomes that much more important.
+
+To marry the GUI with running the kernels in the cloud I used a split setup:
+
+- run the NCU profiler on the Colab cloud machine
+- download the profiler's reports
+- analyze them locally using the NCU UI
+
+I analyzed the profiling metrics together with Claude Code, constantly
+cross-checking my understanding of what's going on. I also used it to analyze
+and annotate the kernels' SASS.
+
+Here are some of the setup details:
+
+- I used [Boehm's repo](https://github.com/siboehm/SGEMM_CUDA) as a starting
+  point, heavily refactoring the benchmarking harness and re-implementing every
+  kernel from scratch.
+- The GPU I used on Colab is one of the default ones: Nvidia T4 (Turing)
 - I used a single matrix size to profile to save time: 4096x4096
-- The durations I report below are the ones from the NCU profiler, and NCU locks
-  the clock at the base rate (600 MHz in my reports), so the durations should
-  only be judged in comparison, not as absolute numbers.
-- I analyzed the profiling metrics together with Claude Code constantly
-  cross-checking my understanding of what's going on.
+- The durations I report below are the ones from the NCU profiler, see the note
+  below.
 
-### On the profiler setup
+> [!IMPORTANT] NCU durations.
+> NCU locks the clock at the base rate (600 MHz in my reports vs the maximum of
+> 1590 MHz), so the durations should only be judged in comparison, not as
+> absolute numbers.
 
-Nvidia has an excellent profiler for analyzing the kernel's performance,
-[NCU](https://developer.nvidia.com/tools-overview/nsight-compute/get-started).
-It supports both a CLI and a graphical UI, and I leaned at first towards using the
-CLI for three reasons:
-
-- it's the most straightforward in the cloud-based setup (I run the kernel in Colab)
-- it's easier to integrate with the AI tooling
-- I find it easier in general to deal with the terminal tools than with UIs
-
-However, NCU has a lot of metrics, some of which are quite complex, and I
-quickly realized that using a GUI provides some crucial benefits, especially
-for someone who's learning:
-
-- it represents the data visually, so it's easier to digest, especially with
-  things like the baseline comparison, which allows you to compare the kernels
-  among each other
-- with all the data gathered in one place and easy to navigate to, it makes
-  discoverability much less of an issue, which is a huge deal for someone who's
-  learning what tools and techniques are available.
+The details on the Turing architecture implemented in T4 can be found in the
+[whitepaper](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf).
 
 ## Naive kernel (k1)
 
