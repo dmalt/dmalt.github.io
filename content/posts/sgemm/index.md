@@ -50,7 +50,7 @@ Here are some of the setup details:
 > absolute numbers.
 
 The details on the Turing architecture implemented in T4 can be found in the
-[whitepaper](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf).
+[NVIDIA's whitepaper](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf).
 
 ## Naive kernel (k1)
 
