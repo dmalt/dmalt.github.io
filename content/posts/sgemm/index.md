@@ -7,7 +7,9 @@ showTableOfContents: true
 
 {{< katex >}}
 
-## The setup: Colab + local profiling info analysis
+## Setup
+
+_Colab + local profiling info analysis._
 
 To climb the ladder I used the following setup:
 
@@ -50,7 +52,30 @@ for someone who's learning:
   discoverability much less of an issue, which is a huge deal for someone who's
   learning what tools and techniques are available.
 
-## The naive kernel: diagnosing memory coalescing issues with sectors/request
+## Naive kernel (k1)
+
+_Diagnosing memory coalescing issues with sectors/request._
+
+<!-- markdownlint-disable -->
+<!-- prettier-ignore-start -->
+{{< kernel.inline "k1_naive" >}}
+{{- $repo := "raw.githubusercontent.com/dmalt/cuda-sgemm-ladder" -}}
+{{- $commit := "9aab5bdc67229b2d65ac391901b329e46ecbdb58" -}}
+{{- $url := printf "https:%s%s/%s/src/kernels/%s.cuh" "//" $repo $commit (.Get 0) -}}
+{{- with try (resources.GetRemote $url) -}}
+  {{- if .Err -}}
+    {{- errorf "kernel shortcode: %s" .Err -}}
+  {{- else if not .Value -}}
+    {{- errorf "kernel shortcode: %s not found" $url -}}
+  {{- else -}}
+    <details><summary>Full code: {{ $.Get 0 }}</summary>
+    {{- transform.Highlight (strings.TrimSpace .Value.Content) "cpp" -}}
+    </details>
+  {{- end -}}
+{{- end -}}
+{{< /kernel.inline >}}
+<!-- prettier-ignore-end -->
+<!-- markdownlint-enable -->
 
 Running the naive kernel took 2.25 seconds on the T4 (Boehm's A6000 produced
 0.5s for comparison) -- very slow, no surprises there. As explained by the
@@ -103,34 +128,36 @@ The answer hides in one of the NCU optimization suggestions:
 
 Let's take a look at the Warp State Statistics for the naive kernel:
 
-![k21 warp state](assets/k21_warp_stats.png)
+![k1 warp state](assets/k21_warp_stats.png)
 
 We see that same 236 out of 250 cycles figure for the 'Stall LG Throttle'.
 What's 'LG Throttle'? To quote the Nvidia Developer blog on this, it's
 
-> ... “average # of warps resident per issue cycle, waiting for a free entry in the
-> LSU instruction queue”. LSU is Load/Store Unit, one of the functional units in
-> a GPU SM.
+> ... “average # of warps resident per issue cycle, waiting for a free entry in
+> the LSU instruction queue”. LSU is Load/Store Unit, one of the functional
+> units in a GPU SM.
 
 So the warps are stalled waiting for the LSU pipeline. This pipeline is the one
 that's responsible for the requests to L1. Let's check the Compute Workload
 Analysis section, which reports utilization of the pipes, including LSU:
 
-![k21 pipes](assets/k21_pipes.png)
+![k1 pipes](assets/k21_pipes.png)
 
 It sits at a mere 6.05%. Same number as we saw in the SOL table above for the
-Compute Throughput. The reason is that Compute Throughput is an aggregate metric - it
-reports the maximum among several other metrics, LSU being one of them.
+Compute Throughput. The reason is that Compute Throughput is an aggregate
+metric - it reports the maximum among several other metrics, LSU being one of
+them.
 
 But the important part is that LSU is nowhere near saturation. So it's not like
 we make too many requests to the LSU. But it's the one we're waiting for. What
 does it mean? Should be obvious, but it wasn't for me at the time. It means
 that we don't use it efficiently. And there's another metric pointing at this.
 
-If we look at the "Memory Workload Analysis" section and switch from 'Memory Chart'
-to 'Memory Tables' in the dropdown next to the section title, we'll see a whole bunch
-of stats in the L1/TEX Cache section. We're interested in the column called
-'sectors/request'. For the 'Global Load' section it reads '16.5'. This is very high!
+If we look at the "Memory Workload Analysis" section and switch from 'Memory
+Chart' to 'Memory Tables' in the dropdown next to the section title, we'll see
+a whole bunch of stats in the L1/TEX Cache section. We're interested in the
+column called 'sectors/request'. For the 'Global Load' section it reads '16.5'.
+This is very high!
 
 To see why, we need to understand what a sector is and what a good memory access
 pattern should look like. When we fetch data from L1, the access is
@@ -148,33 +175,35 @@ Let's see where this number comes from. Here's how we multiply a row of A by a c
 of B:
 
 ```cpp
-const uint x = blockIdx.x * blockDim.x + threadIdx.x;
-const uint y = blockIdx.y * blockDim.y + threadIdx.y;
+const uint tRow = blockIdx.x * blockDim.x + threadIdx.x;
+const uint tCol = blockIdx.y * blockDim.y + threadIdx.y;
 ...
-for (int i = 0; i < K; i++) {
-  acc += A[x * K + i] * B[i * N + y];
+for (int iDot = 0; iDot < K; iDot++) {
+  acc += A[tRow * K + iDot] * B[iDot * N + tCol];
 }
 ```
 
-For `A[x * K + i]`, lanes in a warp, following the `x` index, access the elements of
-the row-major matrix A in a column-major fashion, so each of the 32 accesses touches
-a unique sector, 32 sectors in total. Then, for `B[i * N + y]`, `y` is slow-varying,
-so the index is the same for each lane in the warp -- each lane loads the same
-element, resulting in a broadcast access pattern: 1 sector/request. On average we
-get `(32 + 1)/2 = 16.5` sectors/request.
+For `A[tRow * K + iDot]`, lanes in a warp, following the `tRow` index, access
+the elements of the row-major matrix A in a column-major fashion, so each of
+the 32 accesses touches a unique sector, 32 sectors in total. Then,
+for `B[iDot * N + tCol]`, `tCol` is slow-varying, so the index is the same for
+each lane in the warp -- each lane loads the same element, resulting in a
+broadcast access pattern: 1 sector/request. On average we get `(32 + 1)/2 =
+16.5` sectors/request.
 
 So what happens is because of the uncoalesced memory access every request loading
 elements of matrix A touches 8x the data it needs, causing every request to be slow,
 hence the low LSU throughput clogging up everything downstream.
 
-Coming back to the L1/TEX cache throughput of 99.9%. It's also the aggregate metric
-and, to tie it back to the sectors/request, I looked into what it's composed of and
-what is the primary limiting one. It can be done similar to this:
+Coming back to the L1/TEX cache throughput of 99.9%. It's also the aggregate
+metric and, to tie it back to the sectors/request, I looked into what it's
+composed of and what is the primary limiting one. It can be done similar to
+this:
 
 ```sh
 ncu --metrics breakdown:l1tex__throughput.avg.pct_of_peak_sustained_active \
-    --kernel-name regex:sgemm_naive_dmalt --launch-count 1 \
-    ./sgemm/build/sgemm 21
+    --kernel-name regex:k1_naive --launch-count 1 \
+    ./build/sgemm 1
 ```
 
 The output I got was as follows:
@@ -220,21 +249,27 @@ what happens is as follows.
 Or at least I think that's what happens: some of the things, like how
 sectors/request translate into the wavefronts, I can't directly ascertain.
 
-## The coalesced kernel: identifying L1 as the bottleneck with the warp state statistics
+## Coalesced kernel (k2, k2a)
+
+_Identifying L1 as the bottleneck with the warp state statistics._
+
+{{< kernel.inline "k2_coalesce" />}}
+
+{{< kernel.inline "k2a_coalesce_indswap" />}}
 
 To mitigate the observed issues with the naive kernel, we swap `threadIdx.x`
 and `threadIdx.y` between what indexes rows and what columns of A;
 the rest of the kernel stays the same as the naive version:
 
 ```cpp
-const uint iCol = blockIdx.x * blockDim.x + threadIdx.x;
-const uint iRow = blockIdx.y * blockDim.y + threadIdx.y;
-if (iRow < M && iCol < N) {
+const uint tCol = blockIdx.x * blockDim.x + threadIdx.x;
+const uint tRow = blockIdx.y * blockDim.y + threadIdx.y;
+if (tRow < M && tCol < N) {
   float acc = 0.0;
-  for (int i = 0; i < K; i++) {
-    acc += A[iRow * K + i] * B[i * N + iCol];
+  for (int iDot = 0; iDot < K; iDot++) {
+    acc += A[tRow * K + iDot] * B[iDot * N + tCol];
   }
-  C[iRow * N + iCol] = alpha * acc + beta * C[iRow * N + iCol];
+  C[tRow * N + tCol] = alpha * acc + beta * C[tRow * N + tCol];
 }
 ```
 
@@ -242,8 +277,8 @@ if (iRow < M && iCol < N) {
 > Boehm in his article does it differently: he uses
 > a single linear thread index `threadIdx.x` and manually wraps it
 > into a 2D structure with:
-> `const uint iCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);`
-> `const uint iRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);`
+> `const uint tCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);`
+> `const uint tRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);`
 > Our approach is equivalent. I just felt bare swapping is a more atomic next step.
 
 The point of swapping is that `threadIdx.x` is the 'fast' thread index,
@@ -281,7 +316,11 @@ from latency to the number of requests.
 Note also that the hit rate for L1 is still very high at 94.98%, so most
 of the inefficiency of loading from global memory is absorbed by the L1 cache.
 
-## Shared memory blocking: shifting the bottleneck and how the intuition fails us
+## Shared memory (k3)
+
+_Shifting the bottleneck and how the intuition fails us._
+
+{{< kernel.inline "k3_shared_mem" />}}
 
 What Boehm does next in his post is lay out the global memory access textbook
 argument. He argues that since all our loads are to the global memory and
@@ -308,39 +347,39 @@ we went from 10.4/19.52 (LG) to 26.72/41.36 (MIO) cycles -- much worse!
 On the other hand, we see that the total number of instructions went down from
 17.7G to 6G suggesting that we're doing less work now - almost 3-fold.
 
-Looking at the Memory Workload charts for the coalesced kernel (k23) and the
-shared memory one (k25) we also see far fewer requests to the shared memory:
+Looking at the Memory Workload charts for the coalesced kernel (k2) and the
+shared memory one (k3) we also see far fewer requests to the shared memory:
 
-![K23 memory workload](assets/k23_memory_workload.png)
+![K2 memory workload](assets/k23_memory_workload.png)
 
 ---
 
-![K25 memory workload](assets/k25_memory_workload.png)
+![K3 memory workload](assets/k25_memory_workload.png)
 
 We already know that L1 and Shared memory are effectively the same thing, and
 the number of requests went down from 4.3G to 2.68G. Provided that we already
 know that the global memory traffic is not the issue, that must be it!
 
-### Diagnosing the SMEM instructions shrink with SASS
+### SMEM instructions in SASS
 
 Let's try to calculate naively how many SMEM requests our kernel needs for a
 `4096x4096` matrix multiplication. First, the inner loop is 4096 iterations,
-and inside we need to load elements of A and B, from L1 in case of k23 and from
-SMEM in case of k25. Then there are `4096^2` such loops, one per output
+and inside we need to load elements of A and B, from L1 in case of k2 and from
+SMEM in case of k3. Then there are `4096^2` such loops, one per output
 element, so `4096^3 * 2`, and that total must be divided by 32, since the
 requests are formed per warp. That gives `4096^3 * 2 / 32 = 4 294 967 296` -
-our 4.3 G for k23 up to a small delta. The same should be true for k25, but its
+our 4.3 G for k2 up to a small delta. The same should be true for k3, but its
 number of requests is almost 2 times lower! Let's take this inner loop of the kernel
 
 ```cpp
 ...
-for (int i = 0; i < BLOCKSIZE; i++) {
-  acc += As[tRow * BLOCKSIZE + i] * Bs[i * BLOCKSIZE + tCol];
+for (int iDot = 0; iDot < BLOCKSIZE; iDot++) {
+  acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];
 }
 ...
 ```
 
-and see the SASS code that the compiler generated for it in k25. The
+and see the SASS code that the compiler generated for it in k3. The
 instructions below are grouped and annotated by Claude for readability; it's
 not the compiler's order. Note also that the `BLOCKSIZE` we statically define in
 the code is 32.
@@ -440,40 +479,40 @@ knowledge and fully unrolls the loop. Second and most importantly, it uses the
 vectorized `LDS.U.128` instructions to load 4 elements of A with one
 instruction. That's new!
 
-For comparison, here's the same SASS piece for k23:
+For comparison, here's the same SASS piece for k2:
 
 ```asm
 IMAD.MOV.U32 R19, RZ, RZ, 0x4                // R19 = 4 (bytes per float)
 
-// iteration i
-IADD3 R4, R24, -0x3, RZ                      // index of A[i]
+// iteration iDot
+IADD3 R4, R24, -0x3, RZ                      // index of A[iDot]
 IMAD.WIDE.U32 R4, R4, R19, c[0x0][0x170]     // address = index * 4 + A (64-bit)
-LDG.E.SYS R4, [R4]                           // A[i]
+LDG.E.SYS R4, [R4]                           // A[iDot]
 IMAD.WIDE.U32 R6, R28, R19, c[0x0][0x178]    // address = index * 4 + B (64-bit)
-LDG.E.SYS R7, [R6]                           // B[i]
-FFMA R4, R7, R4, R2                          // acc += A[i] * B[i]
+LDG.E.SYS R7, [R6]                           // B[iDot]
+FFMA R4, R7, R4, R2                          // acc += A[iDot] * B[iDot]
 
-// iteration i+1
-IADD3 R8, R24, -0x2, RZ                      // index of A[i+1]
+// iteration iDot+1
+IADD3 R8, R24, -0x2, RZ                      // index of A[iDot+1]
 IMAD.WIDE.U32 R8, R8, R19, c[0x0][0x170]
-LDG.E.SYS R8, [R8]                           // A[i+1]
+LDG.E.SYS R8, [R8]                           // A[iDot+1]
 IMAD.WIDE.U32 R10, R25, R19, c[0x0][0x178]
-LDG.E.SYS R11, [R10]                         // B[i+1]
-FFMA R4, R11, R8, R4                         // acc += A[i+1] * B[i+1]
+LDG.E.SYS R11, [R10]                         // B[iDot+1]
+FFMA R4, R11, R8, R4                         // acc += A[iDot+1] * B[iDot+1]
 
-// iteration i+2
-IADD3 R12, R24, -0x1, RZ                     // index of A[i+2]
+// iteration iDot+2
+IADD3 R12, R24, -0x1, RZ                     // index of A[iDot+2]
 IMAD.WIDE.U32 R12, R12, R19, c[0x0][0x170]
-LDG.E.SYS R12, [R12]                         // A[i+2]
+LDG.E.SYS R12, [R12]                         // A[iDot+2]
 IMAD.WIDE.U32 R14, R26, R19, c[0x0][0x178]
-LDG.E.SYS R15, [R14]                         // B[i+2]
-FFMA R4, R15, R12, R4                        // acc += A[i+2] * B[i+2]
+LDG.E.SYS R15, [R14]                         // B[iDot+2]
+FFMA R4, R15, R12, R4                        // acc += A[iDot+2] * B[iDot+2]
 
-// iteration i+3
+// iteration iDot+3
 IMAD.WIDE.U32 R16, R24, R19, c[0x0][0x170]
-LDG.E.SYS R16, [R16]                         // A[i+3]
+LDG.E.SYS R16, [R16]                         // A[iDot+3]
 IMAD.WIDE.U32 R18, R27, R19, c[0x0][0x178]
-LDG.E.SYS R19, [R18]                         // B[i+3]
+LDG.E.SYS R19, [R18]                         // B[iDot+3]
 
 // advance the indices and test the loop condition
 IADD3 R23, R23, 0x4, RZ                      // loop counter += 4
@@ -482,12 +521,12 @@ IMAD R28, R29, 0x4, R28                      // B indices += 4 * R29
 IMAD R25, R29, 0x4, R25
 LEA R26, R29, R26, 0x2
 LEA R27, R29, R27, 0x2
-IADD3 R2, R30, R23, RZ                       // R2 is free here: reused for the loop test
+IADD3 R2, R30, R23, RZ                       // R2 is free: reused for loop test
 ISETP.NE.AND P1, PT, R2, RZ, PT
 
-// iteration i+3, continued
-FFMA R2, R19, R16, R4                        // acc += A[i+3] * B[i+3]
-@P1  BRA `(.L_x_2) 0x78526f25fb30            // back to iteration i
+// iteration iDot+3, continued
+FFMA R2, R19, R16, R4                        // acc += A[iDot+3] * B[iDot+3]
+@P1  BRA `(.L_x_2) 0x78526f25fb30            // back to iteration iDot
 
 // remainder loop: one iteration per pass, for the leftover iterations
 @!P0 BRA `(.L_x_0) 0x78526f25fe30
@@ -497,31 +536,31 @@ IMAD.IADD R20, R21, 0x1, R20
 MOV R6, 0x4
 IMAD.WIDE.U32 R4, R23, R6, c[0x0][0x170]
 IMAD.WIDE.U32 R6, R20, R6, c[0x0][0x178]
-LDG.E.SYS R4, [R4]                           // A[i]
-LDG.E.SYS R7, [R6]                           // B[i]
+LDG.E.SYS R4, [R4]                           // A[iDot]
+LDG.E.SYS R7, [R6]                           // B[iDot]
 IADD3 R22, R22, -0x1, RZ
 IADD3 R23, R23, 0x1, RZ
 ISETP.NE.AND P0, PT, R22, RZ, PT
 IADD3 R20, R20, c[0x0][0x164], RZ
-FFMA R2, R7, R4, R2                          // acc += A[i] * B[i]
+FFMA R2, R7, R4, R2                          // acc += A[iDot] * B[iDot]
 ```
 
-So, no vectorized `LDG.128` loads for k23, only the bare `LDG`s. Is it possible
+So, no vectorized `LDG.128` loads for k2, only the bare `LDG`s. Is it possible
 that using shared memory blocks merely enabled a better use of the vectorized
 memory access -- and has nothing to do with data locality?
 
 > [!NOTE]
 > `LDG` is a global memory load instruction and we compare it against
-> k25's `LDS`, which is for SMEM, but here it doesn't matter,
+> k3's `LDS`, which is for SMEM, but here it doesn't matter,
 > since as we know those `LDG`s hit the L1 cache anyway.
 
-### Experiments with breaking the compiler optimizations
+### Compiler experiments
 
-Let's take a look at the code for k25:
+Let's take a look at the code for k3:
 
 ```cpp
 template <const uint BLOCKSIZE>
-__global__ void sgemm_shared_mem_block_dmalt(int M, int N, int K, float alpha,
+__global__ void k3_shared_mem(int M, int N, int K, float alpha,
     const float *A, const float *B, float beta, float *C) {
 
   __shared__ float As[BLOCKSIZE * BLOCKSIZE];
@@ -546,8 +585,8 @@ __global__ void sgemm_shared_mem_block_dmalt(int M, int N, int K, float alpha,
     A += BLOCKSIZE;
     B += BLOCKSIZE * N;
 
-    for (int i = 0; i < BLOCKSIZE; i++) {
-      acc += As[tRow * BLOCKSIZE + i] * Bs[i * BLOCKSIZE + tCol];
+    for (int iDot = 0; iDot < BLOCKSIZE; iDot++) {
+      acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];
     }
     __syncthreads();
 
@@ -556,8 +595,9 @@ __global__ void sgemm_shared_mem_block_dmalt(int M, int N, int K, float alpha,
 }
 ```
 
-We saw above that for the line `acc += As[tRow * BLOCKSIZE + i] * Bs[i *
-BLOCKSIZE + tCol];` when accessing `As[tRow * BLOCKSIZE + i]` the compiler
+We saw above that for the line
+`acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];`
+when accessing `As[tRow * BLOCKSIZE + iDot]` the compiler
 issues those `LDS.128` instructions. This was not happening before when loading
 the elements of `A` from GMEM via L1 cache. What enabled it now? It is
 `BLOCKSIZE` being a compile-time constant and set nicely to 32! Let's see why.
@@ -577,17 +617,16 @@ guide](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/inde
 it's safe to assume the same holds for SMEM.)
 
 So, in order for the compiler to read four fp32 elements of As (or A), `tRow *
-BLOCKSIZE + i, tRow * BLOCKSIZE + i + 1, tRow * BLOCKSIZE + i + 2,  tRow *
-BLOCKSIZE + i + 3` as 16 bytes at once, the compiler needs each of the
-underlying addresses to be a multiple of 16. Note that the matrix row `tRow` is
-generally different between threads, so each thread reads a row of As
+BLOCKSIZE + iDot, tRow * BLOCKSIZE + iDot + 1, tRow * BLOCKSIZE + iDot + 2,
+tRow * BLOCKSIZE + iDot + 3` as 16 bytes at once, the compiler needs each of
+the underlying addresses to be a multiple of 16. Note that the matrix row
+`tRow` is generally different between threads, so each thread reads a row of As
 independently. Any address can be represented as `base + offset`. The offset
-here would be the index into the array: `tRow * BLOCKSIZE + i`. So what we really
-have is the condition `(base + sizeof(float) * (tRow * BLOCKSIZE + 4 * j)) % 16
-== 0` with `sizeof(float) = 4 bytes`, and the 4 appearing in `4 * j` because we
-only need to consider alignment on the first element in the set of 4.
-It's not hard to see that this will hold only when both the `base`
-address is a multiple of 16 and `BLOCKSIZE` is a multiple of 4.
+here would be the index into the array: `tRow * BLOCKSIZE + iDot`. So what we
+really have is the condition `(base + sizeof(float) * (tRow * BLOCKSIZE + 4 *
+j)) % 16 == 0` with `sizeof(float) = 4 bytes`, and the 4 appearing in `4 * j`
+because we only need to consider alignment on the first element in the set of 4. It's not hard to see that this will hold only when both the `base` address
+is a multiple of 16 and `BLOCKSIZE` is a multiple of 4.
 
 The `base` address is usually aligned without any extra effort on our part. For
 instance, SMEM has its own address space for each thread block, so the
@@ -600,20 +639,20 @@ the importance of defining `BLOCKSIZE` as a compile-time constant.
 This is all in theory. To check how it works in practice, I've coded 2
 versions of the same kernel that attempt to disrupt the compiler's
 optimizations by using the runtime version of `BLOCKSIZE` instead of the
-compile-time one, kernels 30 and 31.
+compile-time one, k3a and k3b.
 
-The difference with k25 is that for k30 the `BLOCKSIZE` parameter is completely
-replaced by a runtime parameter `bs`, and for k31 `bs` replaces only the inner
-loop limit -- at this point Claude suggested that k25's performance gain might
+The difference with k3 is that for k3a the `BLOCKSIZE` parameter is completely
+replaced by a runtime parameter `bs`, and for k3b `bs` replaces only the inner
+loop limit -- at this point Claude suggested that k3's performance gain might
 be related to the full unrolling of the inner loop, which would be hindered by
 the loop bound unknown at compile time. The latter proved to be a dead end, but
-k31 appeared to be interesting for a different reason.
+k3b appeared to be interesting for a different reason.
 
 ```cpp
-// Kernel 30: full runtime geometry. `bs` replaces BLOCKSIZE everywhere
-__global__ void sgemm_shared_mem_block_runtime_dmalt(int M, int N, int K,
+// Kernel 3a: full runtime geometry. `bs` replaces BLOCKSIZE everywhere
+__global__ void k3a_shared_mem_runtime(int M, int N, int K,
     float alpha, const float *A, const float *B,
-    float beta, float *C, int bs) {    // <===
+    float beta, float *C, int bs) {                        // <===
 
   __shared__ float As[32 * 32];
   __shared__ float Bs[32 * 32];
@@ -621,24 +660,24 @@ __global__ void sgemm_shared_mem_block_runtime_dmalt(int M, int N, int K,
   const uint bkRow = blockIdx.x;
   const uint bkCol = blockIdx.y;
 
-  const uint tCol = threadIdx.x % bs;                // <===
-  const uint tRow = threadIdx.x / bs;                // <===
+  const uint tCol = threadIdx.x % bs;                      // <===
+  const uint tRow = threadIdx.x / bs;                      // <===
 
-  A += bkRow * bs * K;                               // <===
-  B += bkCol * bs;                                   // <===
-  C += bs * (bkRow * N + bkCol);                     // <===
+  A += bkRow * bs * K;                                     // <===
+  B += bkCol * bs;                                         // <===
+  C += bs * (bkRow * N + bkCol);                           // <===
 
   float acc = 0.0;
-  for (int bkIdx = 0; bkIdx < K; bkIdx += bs) {      // <===
-    As[tRow * bs + tCol] = A[tRow * K + tCol];       // <===
-    Bs[tRow * bs + tCol] = B[tRow * N + tCol];       // <===
+  for (int bkIdx = 0; bkIdx < K; bkIdx += bs) {            // <===
+    As[tRow * bs + tCol] = A[tRow * K + tCol];             // <===
+    Bs[tRow * bs + tCol] = B[tRow * N + tCol];             // <===
     __syncthreads();
 
-    A += bs;                                         // <===
-    B += bs * N;                                     // <===
+    A += bs;                                               // <===
+    B += bs * N;                                           // <===
 
-    for (int i = 0; i < bs; i++) {                   // <===
-      acc += As[tRow * bs + i] * Bs[i * bs + tCol];  // <===
+    for (int iDot = 0; iDot < bs; iDot++) {                // <===
+      acc += As[tRow * bs + iDot] * Bs[iDot * bs + tCol];  // <===
     }
     __syncthreads();
 
@@ -646,9 +685,9 @@ __global__ void sgemm_shared_mem_block_runtime_dmalt(int M, int N, int K,
   C[tRow * N + tCol] = alpha * acc + C[tRow * N + tCol] * beta;
 }
 
-// Kernel 31: identical to 25 except the inner loop trip count comes from `bs`.
+// Kernel 3b: identical to 3 except the inner loop trip count comes from `bs`.
 template <const uint BLOCKSIZE>
-__global__ void sgemm_shared_mem_block_nounroll_dmalt(int M, int N, int K,
+__global__ void k3b_shared_mem_nounroll(int M, int N, int K,
     float alpha, const float *A, const float *B, float beta, float *C, int bs) {
 
   __shared__ float As[BLOCKSIZE * BLOCKSIZE];
@@ -673,8 +712,8 @@ __global__ void sgemm_shared_mem_block_nounroll_dmalt(int M, int N, int K,
     A += BLOCKSIZE;
     B += BLOCKSIZE * N;
 
-    for (int i = 0; i < bs; i++) {                                  // <===
-      acc += As[tRow * BLOCKSIZE + i] * Bs[i * BLOCKSIZE + tCol];
+    for (int iDot = 0; iDot < bs; iDot++) {                         // <===
+      acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];
     }
     __syncthreads();
 
@@ -683,87 +722,85 @@ __global__ void sgemm_shared_mem_block_nounroll_dmalt(int M, int N, int K,
 }
 ```
 
-So what's the performance for these two kernels? A reminder: k25 was at 323 ms.
+So what's the performance for these two kernels? A reminder: k3 was at 323 ms.
 
-- k30: 447 ms
-- k31: 345 ms
+- k3a: 447 ms
+- k3b: 345 ms
 
 So replacing the `BLOCKSIZE` with a runtime variable puts the SMEM blocking
-kernel back to k23's performance, while having the same tiling
-structure and therefore the same data locality as k25!
+kernel back to k2's performance, while having the same tiling
+structure and therefore the same data locality as k3!
 
 Let's take a look at the number of `SMEM` requests for these two kernels:
 
-- k30: 4.29 G
-- k31: 3.22 G
+- k3a: 4.29 G
+- k3b: 3.22 G
 
-So k30 is back to 2 requests/iteration -- no vectorization (confirmed by its SASS).
-But k31 is weird: some vectorization is there, but it's not the same as k25. SASS sheds
-light on it:
+So k3a is back to 2 requests/iteration -- no vectorization (confirmed by its
+SASS). But k3b is weird: some vectorization is there, but it's not the same as
+k3. SASS sheds light on it:
 
-![K31 inner loop SASS](assets/k31_sass.png)
+![K3b inner loop SASS](assets/k31_sass.png)
 
-So it uses `LDS.U.64` instructions! Why not `LDS.U.128`? I don't know. But that explains
-the difference in the requests total.
+So it uses `LDS.U.64` instructions! Why not `LDS.U.128`? I don't know. But that
+explains the difference in the requests total.
 
-#### A misaligned `As` row breaks vectorization
+#### Breaking alignment
 
-To nail down the alignment assumption, I ran 3 more versions of k25,
+To nail down the alignment assumption, I ran 3 more versions of k3,
 changing the size of `As` so that its number of columns is not such a nice
 power of 2 as `BLOCKSIZE`, to see if it breaks things as expected.
 The used values are:
 
-- `STRIDE=33` -- an odd number, should completely break alignment
-- `STRIDE=34` -- even number, but not a multiple of 4 -- `LDS.128` shouldn't be
+- `STRIDE=43` -- an odd number, should completely break alignment
+- `STRIDE=46` -- even number, but not a multiple of 4 -- `LDS.128` shouldn't be
   possible, but `LDS.64` still should.
-- `STRIDE=36` -- a multiple of 4, but not a power of 2 as in the original.
+- `STRIDE=48` -- a multiple of 4, but not a power of 2 as in the original.
   To exclude any power of 2 magic.
 
 |                       |       |          |           |
 | --------------------- | ----- | -------- | --------- |
-| `As` STRIDE           | 33    | 34       | 36        |
+| `As` STRIDE           | 43    | 46       | 48        |
 | duration, ms          | 430   | 338      | 329       |
 | `As` load instruction | `LDS` | `LDS.64` | `LDS.128` |
 
 As expected, the times fell into the same performance bins as their counterparts:
 
-|              |             |                |                 |
-| ------------ | ----------- | -------------- | --------------- |
-| kernel       | k30 (`LDS`) | k31 (`LDS.64`) | k25 (`LDS.128`) |
-| duration, ms | 447         | 345            | 323             |
-
----
+|              |             |                |                |
+| ------------ | ----------- | -------------- | -------------- |
+| kernel       | k3a (`LDS`) | k3b (`LDS.64`) | k3 (`LDS.128`) |
+| duration, ms | 447         | 345            | 323            |
 
 Another puzzling thing is that despite the number of requests to SMEM being
-significantly higher for k31 vs k25 (3.22 G vs 2.68 G) performance stays roughly on
-par: 345 ms vs 323 ms. How can this be? The reason is that requests
-don't necessarily measure the same amount of work. This is where the concept
-of a wavefront comes in handy again. Let's dig into the 'Memory Workload
-Analysis/Memory tables' section to see how many wavefronts those requests generated
-for our kernels:
+significantly higher for k3b vs k3 (3.22 G vs 2.68 G) performance stays roughly
+on par: 345 ms vs 323 ms. How can this be? The reason is that requests don't
+necessarily measure the same amount of work. This is where the concept of a
+wavefront comes in handy again. Let's dig into the 'Memory Workload
+Analysis/Memory tables' section to see how many wavefronts those requests
+generated for our kernels:
 
 | kernel | Requests   | Wavefronts |
 | ------ | ---------- | ---------- |
-| k23    | 4295491584 | 4295491584 |
-| k25    | 2684354560 | 3221225472 |
-| k30    | 4294967296 | 4294967296 |
-| k31    | 3221225472 | 3221225472 |
+| k2     | 4295491584 | 4295491584 |
+| k3     | 2684354560 | 3221225472 |
+| k3a    | 4294967296 | 4294967296 |
+| k3b    | 3221225472 | 3221225472 |
 
-(k23 - global loads, k25, k30 and k31 - shared loads).
+(k2 - global loads, k3, k3a and k3b - shared loads).
 
-So we see that k25 is the only kernel for which the number of requests doesn't
+So we see that k3 is the only kernel for which the number of requests doesn't
 match the number of wavefronts. Likely, what happens here is that `LDS.U.128`
 is translated into 2 wavefronts, while `LDS.U.64` - into 1. Using the same
 arithmetic, but with 1.25 and 1.5 LDS/iteration instead of 2 we get exactly
 2.68 G and 3.22 G requests. Note that the wavefronts number matches the
-kernels' performance: k25 is on par with k31, while k23 is similar to k30.
+kernels' performance: k3 is on par with k3b, while k2 is similar to k3a.
 
-##### K25's conclusion
+##### K3's conclusion
 
 What did we learn from this deep dive? I guess I can boil it down to the following:
 
 1. Shared memory blocking didn't speed up the kernel through data reuse. With
-   scalar `LDS` loads from shared memory it is as slow as k23. The gain comes
+   scalar `LDS` loads from shared memory it is as slow as k2. The gain comes
    from the compiler's vectorized `LDS.128` loads of `As`, which cut the number
    of wavefronts, and the compiler can only emit them when it can prove the
    rows are aligned.
@@ -773,10 +810,14 @@ What did we learn from this deep dive? I guess I can boil it down to the followi
    longer per instruction (41.36 vs 19.52 cycles) but executes about 3x fewer
    instructions (6G vs 17.7G), which nets out to the 1.4x speedup.
 
-## 1D blocktiling: attacking the MIO
+## 1D blocktiling (k4)
+
+_Attacking the MIO._
+
+{{< kernel.inline "k4_1d_blocktiling" />}}
 
 We saw that the shared memory pipeline (MIO) is still the main stall reason for
-k25. The next kernel's optimization is pointed directly at this: we increase
+k3. The next kernel's optimization is pointed directly at this: we increase
 the arithmetic intensity of the kernel by going from computing a single output
 element per thread to computing multiple. This should reduce the pressure on
 the shared memory due to the better data reuse: every element loaded from SMEM
@@ -789,19 +830,19 @@ Kernel duration improved to 145 ms. We also see far fewer requests to SMEM
 Instruction statistics for the first time show floating point operations as
 the most prominent type:
 
-![k26 instruction statistics](assets/k26_instruction_stats.png)
+![k4 instruction statistics](assets/k26_instruction_stats.png)
 
 MIO throttle is still the leading cause of stalls, but the metrics are much
 better: 6.02 cycles out of 15.68 cycles in total Warp Cycles Per Issued
 Instruction. It hints towards the next optimization: easing the shared memory load
 even further with 2D blocktiling.
 
-![k26 warp stalls](assets/k26_warp_stalls.png)
+![k4 warp stalls](assets/k26_warp_stalls.png)
 
 > [!NOTE]
 > In his post Boehm suggests that `Bs` is loaded with `LDS.128`
 > instructions. That's a mixup! In reality it's As that's wide-loaded, as we saw
-> before when we zoomed in on k25's performance and SASS. It also suggests that
+> before when we zoomed in on k3's performance and SASS. It also suggests that
 > it's fine to read As non-contiguously in the inner loop: the compiler recognizes
 > that we read the whole BK \* TM chunk in two nested loops and optimizes the
 > loads for us.
@@ -812,18 +853,22 @@ which indeed raised the occupancy, but the duration stayed roughly the same:
 147 ms. Possibly what happens is we're still being limited by the shared memory,
 so adding more warps simply means longer queues.
 
-## 2D blocktiling: performance gains and bank conflicts
+## 2D blocktiling (k5)
+
+_Performance gains and bank conflicts._
+
+{{< kernel.inline "k5_2d_blocktiling" />}}
 
 Continuing the improvement on that same shared memory access path, the 2D
 blocktiling kernel brings the duration further down to 74.4 ms -- a 2x
 improvement, like in the original post.
 
-We also see much better arithmetic pipe utilization (blue: k27, green: k26):
+We also see much better arithmetic pipe utilization (blue: k5, green: k4):
 
-![k27 pipes utilization](assets/k27_pipes.png)
+![k5 pipes utilization](assets/k27_pipes.png)
 
-We also see the increased utilization of L1 cache again: the hit rate for k27
-sits at 18.8% vs 0.77% for k26. How can the cache be utilized if we only load each
+We also see the increased utilization of L1 cache again: the hit rate for k5
+sits at 18.8% vs 0.77% for k4. How can the cache be utilized if we only load each
 element once?
 This is likely caused by loading of the matrix C from the global memory.
 Remember the sectors/request story from the naive kernel diagnosis? Let's consider
@@ -838,34 +883,51 @@ for (int iTM = 0; iTM < TM; ++iTM) {
 }
 ```
 
-What happens here is not dissimilar to k21. Global memory is read in 32-byte
+What happens here is not dissimilar to k1. Global memory is read in 32-byte
 sectors. Because the elements we load within the same warp (indexed by `tCol`)
 are non-contiguous in memory, each 32-byte sector contains both the data we've
 just asked for and the neighbouring elements we don't need yet. We can indirectly
-confirm this by looking at sectors/request statistics for L1. For k27 we see this
+confirm this by looking at sectors/request statistics for L1. For k5 we see this
 value to be 4.37. Let's see if the napkin math agrees:
 
-```txt
-Setup
-  M = N = K = 4096
-  BM = BN = 128,  BK = TM = TN = 8
-  blocks  = (M / BM) * (N / BN)  = 32 * 32 = 1024 = 2^10
-  K-steps = K / BK               = 512          = 2^9
+We have \(M = N = K = 4096\), \(BM = BN = 128\) and
+\(BK = TM = TN = 8\), so
 
-Tile loads (A and B, global -> shared)
-  per K-step a block loads BM * BK = 1024 floats of A and BK * BN = 1024 of B
-  one warp request covers 32 floats -> 32 requests for A + 32 for B = 2^6
-  requests = 2^10 blocks * 2^9 steps * 2^6 = 2^25
-  sectors  = 2^25 * 4                      = 2^27   (4 sectors/request: fully coalesced)
+$$
+\begin{aligned}
+\text{blocks} &= \frac{M}{BM} \cdot \frac{N}{BN} = 32 \cdot 32 = 2^{10} \\
+\text{K-steps} &= \frac{K}{BK} = 512 = 2^9
+\end{aligned}
+$$
 
-C loads (epilogue)
-  one warp request per 32 elements of C
-  requests = M * N / 32  = 2^19
-  sectors  = 2^19 * 32   = 2^24                (32 sectors/request: a sector per thread)
+Let's start with loading the tiles of A and B from global to shared memory. Per
+K-step a block loads \(BM \cdot BK = 1024\) floats of A and \(BK \cdot BN =
+1024\) floats of B. One warp request covers 32 floats, which gives 32 requests
+for A and 32 for B, or \(2 \cdot 32 = 2^6\) in total. These loads are fully
+coalesced, so it's 4 sectors/request:
 
-Average
-  (2^27 + 2^24) / (2^25 + 2^19) = (2^8 + 2^5) / (2^6 + 1) = 288 / 65 = 4.4308
-```
+$$
+\begin{aligned}
+\text{requests} &= \underbrace{1024}_{\text{blocks}=2^{10}} \cdot \underbrace{512}_{\text{K-steps}=2^9} \cdot 2^6 = 2^{25} \\
+\text{sectors} &= 2^{25} \cdot 4 = 2^{27}
+\end{aligned}
+$$
+
+Then, C is loaded in the epilogue. There's one warp request per 32 elements of
+C, and each thread touches its own sector, so it's 32 sectors/request:
+
+$$
+\begin{aligned}
+\text{requests} &= \frac{M \cdot N}{32} = 2^{19} \\
+\text{sectors} &= 2^{19} \cdot 32 = 2^{24}
+\end{aligned}
+$$
+
+On average we get:
+
+$$
+\frac{\text{sectors}}{\text{requests}} = \frac{2^{27} + 2^{24}}{2^{25} + 2^{19}} = \frac{2^8 + 2^5}{2^6 + 1} = \frac{288}{65} \approx 4.43
+$$
 
 So we get estimated 4.43 vs 4.37 measured sectors/request. I say close enough:)
 
@@ -884,33 +946,31 @@ Now, to get that L1 hit rate we need to mention a few things:
 
 Having that in mind, here's what we get for the napkin L1 hit rate:
 
-```txt
-Sectors
-  C loads  = 2^24,  of which hits = 2^24 * 7/8
-  C stores = 2^24,  all counted as hits
-  tiles    = 2^27,  no hits
+- C loads: \(2^{24}\) sectors, of which \(2^{24} \cdot \frac{7}{8}\) are hits
+- C stores: \(2^{24}\) sectors, all counted as hits
+- Tile loads: \(2^{27}\) sectors, no hits
 
-Hit rate
-  (2^24 * 7/8 + 2^24) / (2^27 + 2^24 + 2^24) = (7/8 + 1) / (8 + 1 + 1) = 0.1875
-```
+$$
+\text{hit rate} = \frac{2^{24} \cdot \frac{7}{8} + 2^{24}}{2^{27} + 2^{24} + 2^{24}} = \frac{\frac{7}{8} + 1}{8 + 1 + 1} = 0.1875
+$$
 
 So, 18.75% napkin vs 18.8% measured. Pretty cool! That being said, the number
 of requests to load and store C is still tiny compared to the tile loads
-(`2^19` vs `2^25`), and those are only the GMEM loads -- most of the work is
+(\(2^{19}\) vs \(2^{25}\)), and those are only the GMEM loads -- most of the work is
 still loading from SMEM. So it doesn't affect performance. It's just nice to
 see how we can reason about some of these metrics even when they're puzzling at
 first.
 
 Let's get back to things that are actually crucial for the kernel performance.
 
-Shared memory requests are down to 167772160 (-79.17% vs k26) and the
-wavefronts - to 738197504 (-45.00% vs k26). Interestingly, for the first time we see bank
+Shared memory requests are down to 167772160 (-79.17% vs k4) and the
+wavefronts - to 738197504 (-45.00% vs k4). Interestingly, for the first time we see bank
 conflicts on the shared loads, 301 989 888 in total.
 This will be the main theme of the final kernel, so let's see where they come from.
 
 Bank conflicts can be examined on a per-line basis in the "Source" tab:
 
-![k27 bank conflicts](assets/k27_bank_conflicts_per_line.png)
+![k5 bank conflicts](assets/k27_bank_conflicts_per_line.png)
 
 The metric that shows the bank conflicts is called "L1 Wavefronts Shared Excessive".
 Excessive wavefronts are indeed what results from the bank conflicts: whenever
@@ -923,7 +983,7 @@ let's focus on `Bs` - the reasoning is similar.)
 
 To figure out what's conflicting we need to see what indices a single warp
 produces, modulo the number of banks (32). Let's say `iDot` and `iTN` are 0.
-With `TN=8` we have `(tCol * TN) % 32 = 8 * (tCol % 4)`,
+With \(TN = 8\) we have \((tCol \cdot TN) \bmod 32 = 8 \cdot (tCol \bmod 4)\),
 so we only access 4 different banks out of 32 here. Let's remember this,
 we'll come back to it very soon.
 
@@ -993,22 +1053,26 @@ for (int iTN = 0; iTN < TN; ++iTN) {
 And the most important part, the warp stalls are significantly reduced, but MIO
 Throttle remains the main warp stalling factor:
 
-![k27 warp stalls](assets/k27_warp_stalls.png)
+![k5 warp stalls](assets/k27_warp_stalls.png)
 
-## SMEM and GMEM optimization kernel: less of an issue than it appears {#k28}
+## Vectorization (k6) {#k6}
+
+_Less of an issue than it appears._
+
+{{< kernel.inline "k6_vectorize" />}}
 
 The next kernel in the ladder aims to optimize the memory access by manually
 forcing those wide loads that we already saw the compiler using when the conditions
 are right.
 
-In the k27 section we saw that most of the `As` loads are already
+In the k5 section we saw that most of the `As` loads are already
 in the wide `LDS.128` form, so it's not a big surprise that this kernel is
 only marginally faster than the previous one with a 6.91% speedup down to 69.3 ms.
 
 Inspecting SASS for it confirms that all of the load instructions for As are now
 vectorized, as well as the global loads: we see `LDS.128` and `LDG.128`
-respectively. For `float4 tmp = reinterpret_cast<float4 *>(&A[innerRowA * K +
-innerColA * 4])[0];` we have (no loop unrolling):
+respectively. For `float4 tmp = reinterpret_cast<float4 *>(&A[loadRowA * K +
+loadColA * WLS])[0];` (`WLS = 4`) we have (no loop unrolling):
 
 ```asm
 MOV R40, UR6
@@ -1027,13 +1091,13 @@ and is still the main stall reason (see the figure below).
 Shared-load requests drop by 20% (168M → 134M) but wavefronts only by 9% (738M
 → 671M). Note the correlation with the speedup of 6.91%.
 
-![k28 warp stalls](assets/k28_warp_stalls.png)
+![k6 warp stalls](assets/k28_warp_stalls.png)
 
 Coming back to the bank conflicts, for the shared loads those are down by 11%,
 but 16777216 new shared store conflicts were introduced. The lines
 responsible are the same, except the `As` stores are now split:
 
-![k28 bank conflicts](assets/k28_bank_conflicts_per_line.png)
+![k6 bank conflicts](assets/k28_bank_conflicts_per_line.png)
 
 So, since the MIO throttle is still the main issue, the bank conflicts look
 like an obvious next target to tackle it.
@@ -1050,11 +1114,12 @@ a warp holds two values of `tRow`, each with `tCol` running from 0 to 15.
 for (int iDot = 0; iDot < BK; ++iDot) {
   for (int iTM = 0; iTM < TM; ++iTM) {
     regTM[iTM] = As[iDot * BM + tRow * TM + iTM];
-    }
+  }
   for (int iTN = 0; iTN < TN; ++iTN) {
     regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN];
   }
-  // ... }
+  ...
+}
 ```
 
 > [!NOTE] Calculating the wavefronts.
@@ -1069,30 +1134,30 @@ for (int iDot = 0; iDot < BK; ++iDot) {
 >    [This](https://forums.developer.nvidia.com/t/128-bit-access-bank-conflict/287039)
 >    NVIDIA forum discussion confirms it to an extent.
 > 2. Sometimes the wavefronts can be merged back together. We observed this for
->    k25, for the `As` loads, where each lane accessed the same element
+>    k3, for the `As` loads, where each lane accessed the same element
 >    resulting in 2 wavefronts in total. Spoiler: we'll see more of this
 >    further down the line. Below are the merge rules that fit my observations
 >    (I've tried to confirm these with docs, but to no avail):
 >    1. Wavefronts can only be merged within half-warps, so one 128b load can
->       result in 2 wavefronts at the minimum (the k25 2 wavefronts example)
+>       result in 2 wavefronts at the minimum (the k3 2 wavefronts example)
 >    2. If a quarter-warp is already saturated at 128 bytes, the merge doesn't
->       happen (see sections [k28](k28) and [k40](k40)).
+>       happen (see sections [k6](#k6) and [k8](#k8)).
 
-### `As`
+### `As` wavefronts
 
 First, for `regTM[iTM] = As[iDot * BM + tRow * TM + iTM];`. Each thread loads
 `TM = 8` floats per `iDot` with 2 `LDS.128` instructions (`2 x float4`), so
-it's `8 * 2 = 16` instructions per K-step. Within one
-instruction, the 16 lanes of one `tRow` all read the same `float4` (a
-broadcast), and the other 16 lanes read another `float4` 8 floats further.
-That's 8 different floats in 8 different banks per one issued `LDS.U.128`, so
-one wavefront should be enough. A broadcast `LDS.128`
-resolves into 2 wavefronts (our empirical rule, but others also report it, see
-[here](https://feldmann.nyc/blog/smem-microbenchmarks) and
-[here](https://stackoverflow.com/questions/79972685/how-to-calculate-wavefronts-when-broadcasting)),
+it's `8 * 2 = 16` instructions per K-step. Within one instruction, the 16 lanes
+of one `tRow` all read the same `float4` (a broadcast), and the other 16 lanes
+read another `float4` 8 floats further. That's 8 different floats in 8
+different banks per one issued `LDS.U.128`, so one wavefront should be enough.
+A broadcast `LDS.128` resolves into 2 wavefronts (our empirical rule, but
+others also report it, see
+[this blogpost](https://feldmann.nyc/blog/smem-microbenchmarks) and
+[this stackoverflow discussion](https://stackoverflow.com/questions/79972685/how-to-calculate-wavefronts-when-broadcasting)),
 giving `16 * 2 = 32` wavefronts per warp per K-step.
 
-### `Bs`
+### `Bs` wavefronts
 
 Now, for `regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN];` we again have 16
 `LDS.U.128` instructions per K-step, but they are not broadcasts: `tCol` is the
@@ -1101,11 +1166,11 @@ fast index, so the 16 values of `tCol` ask for 16 different `float4`'s (the seco
 
 Following the 4-stages model, the baseline for each of these instructions is 4
 wavefronts. Each quarter-warp asks for 8 `float4`'s, but those live on the
-conflicting banks: `(tCol * 8) % 32 = 8 * (tCol % 4)`, so for `tCol = 0..7` we get
-a 2-way conflict. So for the 4 quarter-warps we get 8 wavefronts, 4 of which are due
-to the bank conflicts (note, each quarter-warp is saturated: `8 * float4 = 128 bytes`,
-so by our empirical rule the merge shouldn't happen). So in total, for 16 `LDS.U.128`
-we should get `16 * 8 = 128` wavefronts.
+conflicting banks: `(tCol * 8) % 32 = 8 * (tCol % 4)`, so for `tCol = 0..7` we
+get a 2-way conflict. So for the 4 quarter-warps we get 8 wavefronts, 4 of
+which are due to the bank conflicts (note, each quarter-warp is saturated: `8 *
+float4 = 128 bytes`, so by our empirical rule the merge shouldn't happen). So
+in total, for 16 `LDS.U.128` we should get `16 * 8 = 128` wavefronts.
 
 In total, we get 32 + 128 = 160 wavefronts per warp per K-step. With 4096^2 /
 64 / 32 = 8192 warps and K / BK = 512 K-steps that's 160 x 512 x 8192 =
@@ -1120,7 +1185,11 @@ one per bank. So when a warp needs 32 different floats from 32 different banks,
 a scalar `LDS` already gets them in one wavefront, and vectorization can't
 reduce the number of wavefronts, only the number of instructions.
 
-## Topple the throttle {#k29}
+## Bank conflicts (k7) {#k7}
+
+_Topple the throttle._
+
+{{< kernel.inline "k7_bank_conflicts" />}}
 
 Solving the bank conflicts didn't do much for Boehm apart from making the
 kernels slower on his A6000. In my experiments on a T4, however, resolving the
@@ -1130,7 +1199,7 @@ And for the first time we see that SMEM is not the main cause of the warp
 stalls! MIO throttle at 1.3 cycles subsided to "Stall Not Selected"
 with 1.88 cycles out of 8 warp cycles per issued instruction:
 
-![k29 warp stalls](assets/k29_warp_stalls.png)
+![k7 warp stalls](assets/k29_warp_stalls.png)
 
 > [!NOTE]
 > "Stall Not Selected" means that the warp was ready, but another warp was
@@ -1156,50 +1225,50 @@ not the problem however: those are the minority -- total is still down by 88%.
 For curiosity let's look at "L1 Wavefronts Shared Excessive" metric to see
 where the shared store conflicts originate from:
 
-![k29 bank conflicts](assets/k29_bank_conflicts_per_line.png)
+![k7 bank conflicts](assets/k29_bank_conflicts_per_line.png)
 
 We see that they are now equally split between the lines loading `As` and `Bs`
 into the shared memory.
 
 The number of Shared Memory Load requests is up by 150% to 335544320, but the
 wavefronts number is actually down by 40%: 402653184 vs 671088640. Let's again
-napkin-math it. The difference between k28 and k29 is in the `Bs` shared loads:
+napkin-math it. The difference between k6 and k7 is in the `Bs` shared loads:
 
 ```cpp
-regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN]; // k28
+regTN[iTN] = Bs[iDot * BN + iTN + tCol * TN]; // k6
 
-regTN[iTN] = Bs[iDot * BN + iTN * k + tCol];  // k29
+regTN[iTN] = Bs[iDot * BN + iTN * k + tCol];  // k7
 // N.B.: k = BN / TN = 16
 ```
 
 The number of the wrapping loop iterations is the same for both, so let's just
-look at the wavefronts generated by this one line per the `iTN` loop. For k28
+look at the wavefronts generated by this one line per the `iTN` loop. For k6
 we have 2 `LDS.U.128` instructions to load the 8 floats per thread at 8
-wavefronts per iteration (see the k28 section), so for one warp: `2 * 8 = 16`
-wavefronts. For k29, the SASS shows 8 scalar `LDS.U` instructions. `tCol` is
+wavefronts per iteration (see the k6 section), so for one warp: `2 * 8 = 16`
+wavefronts. For k7, the SASS shows 8 scalar `LDS.U` instructions. `tCol` is
 the fast index here, running from 0 to 15, so we access 16 different banks
 without conflicts (but with multicasts). This gives us 1 wavefront per
 instruction, or 8 wavefronts in total. For loading `As` we have `regTM[iTM] =
 As[iDot * BM + tRow * TM + iTM];` in both cases, which produces 2 `LDS.U.128`
 broadcasts at 2 wavefronts each totalling 4 wavefronts. So altogether we have 20
-wavefronts for k28 and 12 wavefronts for k29, (20 - 12) / 20 = 40%.
+wavefronts for k6 and 12 wavefronts for k7, (20 - 12) / 20 = 40%.
 
-| What we load     | k28 instructions | k28 wavefronts | k29 instructions | k29 wavefronts |
-| ---------------- | ---------------- | -------------- | ---------------- | -------------- |
-| `As`             | 2 x `LDS.U.128`  | 2 x 2 = 4      | 2 x `LDS.U.128`  | 2 x 2 = 4      |
-| `Bs`             | 2 x `LDS.U.128`  | 2 x 8 = 16     | 8 x `LDS.U`      | 8 x 1 = 8      |
-| total            | 4                | 20             | 10               | 12             |
-| total per kernel | 134,217,728      | 671,088,640    | 335,544,320      | 402,653,184    |
+| What we load     | k6 instructions | k6 wavefronts | k7 instructions | k7 wavefronts |
+| ---------------- | --------------- | ------------- | --------------- | ------------- |
+| `As`             | 2 x `LDS.U.128` | 2 x 2 = 4     | 2 x `LDS.U.128` | 2 x 2 = 4     |
+| `Bs`             | 2 x `LDS.U.128` | 2 x 8 = 16    | 8 x `LDS.U`     | 8 x 1 = 8     |
+| total            | 4               | 20            | 10              | 12            |
+| total per kernel | 134,217,728     | 671,088,640   | 335,544,320     | 402,653,184   |
 
 The ultimate limit we should hit for an optimal kernel is the floating point
-arithmetic (FMA) pipeline. For k29 it's at 74.42% utilization, suggesting
+arithmetic (FMA) pipeline. For k7 it's at 74.42% utilization, suggesting
 another 25% duration cut should be theoretically possible.
 
-![k29 pipes utilization](assets/k29_pipes.png)
+![k7 pipes utilization](assets/k29_pipes.png)
 
 What's holding us back? Let's take another look at the warp stall statistics:
 
-![k29 warp stalls](assets/k29_warp_stalls.png)
+![k7 warp stalls](assets/k29_warp_stalls.png)
 
 We see that even though MIO Throttle is not at the top anymore, it's still the
 top stall reason we can do something about. Indeed, 'Stall Not Selected' is
@@ -1230,14 +1299,16 @@ the load instruction. The two things that are still in our power though are:
 
 We'll address both points in the last section.
 
-## Warptiling kernel (k40, k41, k42) {#k40}
+## Warptiling (k8, k8a, k8b) {#k8}
+
+{{< kernel.inline "k8_warptiling" />}}
 
 ### Warptiling idea
 
 The idea behind warptiling is somewhat convoluted, but it really boils down to
 the following observation.
 
-In k29 we've been able to resolve the bank conflicts by rearranging the
+In k7 we've been able to resolve the bank conflicts by rearranging the
 elements of the matrix `B` in such a way that threads within one warp read the
 contiguous batch of elements. Since the elements are consecutive, we never go
 past 32 SMEM banks, so we get no conflicts. This comes at a cost of breaking
@@ -1249,7 +1320,7 @@ manner. But doing so requires arranging the threads of a single warp in
 a 2D structure, which I call the 'lane tile' (Boehm calls this 'sub tile' in his
 code). Note, that we've kind of already been doing this with `tCol` taking
 values from 0 to 15 for each warp, when loading from `Bs`. Let's revisit
-how we load `Bs` in k28:
+how we load `Bs` in k6:
 
 ```cpp
 const uint k = BN / TN;  // = 16
@@ -1268,9 +1339,9 @@ what lands on the same banks. Color-coded are the thread-tiles: each
 round-corner colored rectangle represents the `TN=8` elements loaded from SMEM
 by a single thread in blocks of 4.
 
-![k28 Bs banks, one quarter-warp](assets/k28_bs.svg)
+![k6 Bs banks, one quarter-warp](assets/k28_bs.svg)
 
-As we've discussed in [k28](#k28), `tCol` indexing into `Bs` always takes the
+As we've discussed in [k6](#k6), `tCol` indexing into `Bs` always takes the
 same range from 0 to 15, resulting in a 2-way bank conflict per quarter-warp.
 This only happens because the strided access goes beyond the 32 banks, so let's
 just shrink it!
@@ -1302,14 +1373,14 @@ Below's the indexing code for loading `Bs` in this warp-aware fashion. Let's
 omit `As` for simplicity.
 
 ```cpp
-const uint LN = 4;                         // the width of the lane tile
-const uint TN = 8;                         // width of the thread tile
-const uint WN = LN * TN;                   // number of columns in a single warptile
-const uint wN = BN / WN;                   // how many warptiles we have along N; = 128 / 32 = 4
-const uint iWarp = threadIdx.x / 32;       // linear warp index
-const uint iWarpThread = threadIdx.x % 32; // index of a thread in a warp
-const uint wCol = iWarp % wN;              // warptile column
-const uint lCol = iWarpThread % LN;        // column of a thread in a lane tile
+const uint LN = 4;                   // the width of the lane tile
+const uint TN = 8;                   // width of the thread tile
+const uint WN = LN * TN;             // number of columns in a single warptile
+const uint wN = BN / WN;             // how many warptiles we have along N; = 128 / 32 = 4
+const uint iWarp = threadIdx.x / 32; // linear warp index
+const uint iLane = threadIdx.x % 32; // index of a thread in a warp
+const uint wCol = iWarp % wN;        // warptile column
+const uint lCol = iLane % LN;        // column of a thread in a lane tile
 ...
 for (int iTN = 0; iTN < TN; ++iTN) {
   regTN[iTN] = Bs[iDot * BN + wCol * WN + lCol * TN + iTN];
@@ -1336,51 +1407,51 @@ wide loads we only need the blocks of 4 elements to be contiguous, but these blo
 can be split. The final schema for `Bs` looks like this:
 
 ```cpp
-const uint LN = 4;                  // the width of the lane tile
-const uint TN = 8;                  // width of the thread tile
-const uint WN = LN * TN;            // num of columns in a warptile
-const uint wN = BN / WN;            // num warptiles in a blocktile
-const uint iW = threadIdx.x / 32;   // linear warp index
-const uint iwT = threadIdx.x % 32;  // index of a thread in a warp
-const uint wCol = iW % wN;          // warptile column
-const uint lCol = iwT % LN;         // column of a thread in a lane tile
+const uint LN = 4;                   // the width of the lane tile
+const uint TN = 8;                   // width of the thread tile
+const uint WN = LN * TN;             // num of columns in a warptile
+const uint wN = BN / WN;             // num warptiles in a blocktile
+const uint iWarp = threadIdx.x / 32; // linear warp index
+const uint iLane = threadIdx.x % 32; // index of a thread in a warp
+const uint wCol = iWarp % wN;        // warptile column
+const uint lCol = iLane % LN;        // column of a thread in a lane tile
 
-const uint LS = 4;         // load stride for LDS.U.128
-const uint ltN = TN / LS;  // num of lane tiles in a warp tile along N;
+const uint WLS = 4;         // wide load stride for LDS.U.128
+const uint ltN = TN / WLS;  // num of lane tiles in a warp tile along N;
 ...
 for (int ltCol = 0; ltCol < ltN; ++ltCol) {
-  for (int i = 0; i < LS; ++i) {
-    int col = wCol * WN + ltCol * LS * LN + lCol * LS + i;
-    regTN[ltCol * LS + i] = Bs[iDot * BN + col];
+  for (int i = 0; i < WLS; ++i) {
+    int col = wCol * WN + ltCol * WLS * LN + lCol * WLS + i;
+    regTN[ltCol * WLS + i] = Bs[iDot * BN + col];
   }
 }
 ```
 
-The inner loop `for (int i = 0; i < LS; ++i) {...}` reads the elements in
+The inner loop `for (int i = 0; i < WLS; ++i) {...}` reads the elements in
 blocks of 4 and should be compressed into a single `LDS.U.128` instruction by
 the compiler. The outer loop `for (int ltCol = 0; ltCol < ltN; ++ltCol) {...}`
 iterates over the contiguous 4-element blocks. Its iterator `ltCol` indexes into
-`Bs` with a stride `LS * LN` to give room for all the columns of the lane tile to load
+`Bs` with a stride `WLS * LN` to give room for all the columns of the lane tile to load
 their `float4`s. This unties our hands for setting `TN` to any multiple of 4.
 
-![k40 Bs banks, strided float4 blocks](assets/k40_bs.svg)
+![k8 Bs banks, strided float4 blocks](assets/k40_bs.svg)
 
-### Warptiling kernel metrics analysis
+### Metrics analysis
 
-#### k40
+#### Base case: k8
 
-Implementing the ideas above gives us the k40 kernel. The duration compared to
-k29 is -9.34% (56.46 ms vs 62.28 ms). We also see that Stall MIO Throttle has
+Implementing the ideas above gives us the k8 kernel. The duration compared to
+k7 is -9.34% (56.46 ms vs 62.28 ms). We also see that Stall MIO Throttle has
 sunk to the 7th place in the Warp State Statistics leaderboard with a 50%
-decrease in the stall cycles (0.64 vs 1.3 for k29):
+decrease in the stall cycles (0.64 vs 1.3 for k7):
 
-![k40 warp stalls](assets/k40_warp_stalls.png)
+![k8 warp stalls](assets/k40_warp_stalls.png)
 
 Looking at the **Memory Workload Analysis** we see a 60% decrease in the requests
 count (134,217,728 vs 335,544,320), while the number of wavefronts stayed the
-same (402653184). An exact drop of 60% is what's expected here: in k29 we loaded
+same (402653184). An exact drop of 60% is what's expected here: in k7 we loaded
 `TM=8` elements of `As` with 2 `LDS.U.128` instructions plus `TN=8` elements of `Bs`
-with 8 `LDS.U` instructions, 10 instructions in total, while for k40 it's the same 2
+with 8 `LDS.U` instructions, 10 instructions in total, while for k8 it's the same 2
 instructions for `As` + another 2 `LDS.U.128` instructions for `Bs`, or 10 vs 4.
 
 The unchanged wavefront count is also expected here. Notice, however, that for the
@@ -1394,7 +1465,7 @@ drop, as reported by the **Instruction Statistics -> Executed Instructions** we
 can conclude that the performance improvement stems from having significantly fewer
 instructions, each of which is slightly more expensive.
 
-#### k41
+#### Bigger blocktile: k8a
 
 But let's digress a little. Before doing warptiling, Boehm runs the autotuning
 kernel to see which metaparameters best fit his hardware. I skipped this step:
@@ -1402,24 +1473,24 @@ it's expensive to run and doesn't teach you much. However, I still wanted to
 compare my warptiling implementation to Boehm's to see if they are equivalent.
 In effect, this boiled down to increasing the block tile width `BK` from 8 to 16.
 
-It's not the only change that distinguishes k40 from Boehm's k10, but I wanted to
+It's not the only change that distinguishes k8 from Boehm's k10, but I wanted to
 stack them piecemeal, to see what each one buys. Another difference is the
 increased thread tile width from 8 to 16, more on it below.
 
 Looking at the metrics, we could also convince ourselves that this change makes
-sense. From the k40 warp stalls figure we see that the third place is now
+sense. From the k8 warp stalls figure we see that the third place is now
 occupied by the **Long Scoreboard**, which means stalls on the global memory
 access. An easy way we could try to handle this without affecting a lot of
 other things is increasing the block tile width `BK`: we issue
 more `LDG` instructions to the global memory before each `__syncthreads()`, so we're
 able to hide more of the latency.
 
-Let's look at the metrics for k41. Compared to k40 the duration actually increased
-a little: it's at 56.77 ms vs 56.46 ms for k40. So the change didn't translate into
+Let's look at the metrics for k8a. Compared to k8 the duration actually increased
+a little: it's at 56.77 ms vs 56.46 ms for k8. So the change didn't translate into
 any significant improvement. However, looking at the **Warp State Statistics** we
 see that **Stall Long Scoreboard** and **Stall Barrier** both improved:
 
-![k41 warp stalls](assets/k41_warp_stalls.png)
+![k8a warp stalls](assets/k41_warp_stalls.png)
 
 At the same time, the number of issued instructions (**Instruction Statistics
 -> Executed Instructions**) and **Warp Cycles Per Issued Instruction** stayed
@@ -1438,9 +1509,9 @@ surpassed by:
 
 So again, **MIO Throttle** is the target.
 
-### k42 {#k42}
+#### Bitter warptile: k8b {#k8b}
 
-Now let's come back to the two points we've concluded section [k29](#k29) with:
+Now let's come back to the two points we've concluded section [k7](#k7) with:
 
 1. The arithmetic intensity: increasing the portion of the matrix C each thread
    owns means less MIO pipe pressure per FFMA. Note, that we're limited here by
@@ -1464,24 +1535,24 @@ The reason this is especially helpful in our case is that in our warptile for ev
 intensity is essentially maximizing the area of the warptile divided by its perimeter.
 If the area is fixed (or limited by the available registers, let's say), the
 smallest perimeter is achieved for a square. So, because our lane tile is 8 x 4,
-the warptile is `8 * TM x 4 * TN` so for k40 and k41 it's 64 x 32, and doubling
+the warptile is `8 * TM x 4 * TN` so for k8 and k8a it's 64 x 32, and doubling
 `TN` makes it square.
 
 Doubling `TM` instead would of course also increase the arithmetic intensity, but
 not as much: making the warptile square is the most efficient way to do it.
 
-Kernel `k42` is exactly this idea: bumping `TN` to 16 to get a warptile that's
+Kernel `k8b` is exactly this idea: bumping `TN` to 16 to get a warptile that's
 twice as large and square at 64 x 64 elements.
 
-Let's now see how it performs. The duration for `k42` is at 54.10 ms, which is
-4.7% faster than `k41` and almost the same as Boehm's `k10`, which sits at 53.97 ms.
+Let's now see how it performs. The duration for `k8b` is at 54.10 ms, which is
+4.7% faster than `k8a` and almost the same as Boehm's `k10`, which sits at 53.97 ms.
 
 From the **Compute Workload Analysis/Pipe Utilization** we see that the speedup
 roughly matches the increase in the math pipe utilization: it's 85% vs 81.43%
-for `k41`, which is a 4.4% improvement (see below, `k42` - blue, `k41` -
+for `k8a`, which is a 4.4% improvement (see below, `k8b` - blue, `k8a` -
 green).
 
-![k42 pipe utilization](./assets/k42_pipe_utilization.png)
+![k8b pipe utilization](./assets/k42_pipe_utilization.png)
 
 More math pipe utilization was the whole point of increasing the arithmetic
 intensity of course.
@@ -1498,7 +1569,7 @@ $$
 $$
 
 This is the absolute minimum number of cycles necessary for the SGEMM kernel to
-complete. But the measured number of cycles for `k41` is 32.7M, giving a delta
+complete. But the measured number of cycles for `k8a` is 32.7M, giving a delta
 of \(32.7 - 26.85 = 5.85M\). Most of these extra cycles have to come from
 waiting on the data to arrive: MIO throttle or the in-flight shared memory
 requests.
@@ -1513,18 +1584,18 @@ from the shared memory accesses, we'd get the overall speedup of
 Now, could we increase the warptile size even further for even bigger gains? No,
 because of the 255 registers / thread
 [limitation](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-table-memory-information-per-compute-capability):
-`k42` uses 167 registers/thread with \(8 \cdot 16 = 128\) registers taken for
+`k8b` uses 167 registers/thread with \(8 \cdot 16 = 128\) registers taken for
 accumulating the results of the outer products and doubling the warptile
 once more would require at least \(16 \cdot 16 = 256\) registers.
 
-One last thing to say about `k42`. Looking at the **Warp State
+One last thing to say about `k8b`. Looking at the **Warp State
 Statistics/Warp Cycles Per Issued Instruction** we see that it dropped to 6.14
-cycles compared to 8.56 for `k41` - by 28.28%. This might seem like an
-improvement but in reality it's not, because for `k42` the drop in stalls is
-caused by the decrease in occupancy: 37% vs 50% for `k41`. The reason behind this
+cycles compared to 8.56 for `k8a` - by 28.28%. This might seem like an
+improvement but in reality it's not, because for `k8b` the drop in stalls is
+caused by the decrease in occupancy: 37% vs 50% for `k8a`. The reason behind this
 is very simple: we now have fewer active warps, so naturally they clash less.
 
-## cuBLAS kernel
+## cuBLAS
 
 To finish things off, let's take a look at the metrics for the actual cuBLAS kernel,
 to see what the (almost) optimal kernel's metrics look like.
@@ -1536,8 +1607,8 @@ The total number of cycles for this kernel is 27.38M, which is only
 \(27.38 - 26.85 = 0.53M\) cycles above the absolute minimum.
 
 The **Warp State Statistics** section shows that the number of **Warp Cycles
-Per Issued Instruction** is at 6.88. It approaches the value for `k42` (6.14 cycles)
-while being at the same occupancy as `k41` (50%), suggesting that the instructions
+Per Issued Instruction** is at 6.88. It approaches the value for `k8b` (6.14 cycles)
+while being at the same occupancy as `k8a` (50%), suggesting that the instructions
 are packed for the scheduler in a much more efficient manner.
 
 And the **Warp Stall** graph for the cuBLAS kernel looks as follows:
@@ -1547,11 +1618,11 @@ And the **Warp Stall** graph for the cuBLAS kernel looks as follows:
 The MIO Throttle on the figure above sits at a mere 0.12 cycles.
 
 Finally, looking at the **Memory Workload Analysis/Memory Tables** we see that
-the number of requests to the shared memory matches that of `k41` at 135M (vs
-100M for `k42`), but that results in far fewer wavefronts: 269M (vs 402M for
-`k41` and 335M for `k42`). This suggests two things:s 
+the number of requests to the shared memory matches that of `k8a` at 135M (vs
+100M for `k8b`), but that results in far fewer wavefronts: 269M (vs 402M for
+`k8a` and 335M for `k8b`). This suggests two things:
 
-1. The warptile for the cuBLAS kernel is likely the same size as for `k41` (the
+1. The warptile for the cuBLAS kernel is likely the same size as for `k8a` (the
    same number of requests to the shared memory)
 2. There's likely some optimization on top resulting in a better memory access pattern.
 
@@ -1610,7 +1681,7 @@ LDS.U.128 R96, [R76+0xa00]     // A for iDot = 5
 The same double buffering tactic is used for the global memory loads, which I'm not
 showing here for brevity.
 
-To conclude, the cuBLAS kernel has the same warptile structure as `k40/k41`
+To conclude, the cuBLAS kernel has the same warptile structure as `k8/k8a`
 while being about 16% faster and the gain comes from carefully arranging the
 loads so that they don't compete with the FMAs for the scheduler's attention.
 
@@ -1620,29 +1691,31 @@ loads so that they don't compete with the FMAs for the scheduler's attention.
 
 | Kernel            | Duration, ms | Shared load requests | Wavefronts    | Load conflicts | Top stall (cycles of total) | FMA pipe |
 | ----------------- | ------------ | -------------------- | ------------- | -------------- | --------------------------- | -------- |
-| 21 naive          | 5910         | –                    | –             | –              | LG Throttle 236 of 250.39   | 2.65%    |
-| 23 coalesced      | 451          | –                    | –             | –              | LG Throttle 10.4 of 19.52   | 37.14%   |
-| 25 shared mem     | 323          | 2,684,354,560        | 3,221,225,472 | 0              | MIO Throttle 26.72 of 41.36 | 13.87%   |
-| 26 1D tiling      | 145          | 805,306,368          | 1,342,177,280 | 0              | MIO Throttle 6.02 of 15.68  | 30.86%   |
-| 27 2D tiling      | 74.4         | 167,772,160          | 738,197,504   | 301,989,888    | MIO Throttle 3.6 of 10.55   | 61.38%   |
-| 28 vectorized     | 69.3         | 134,217,728          | 671,088,640   | 268,435,456    | MIO Throttle 3.39 of 10.63  | 65.21%   |
-| 29 bank conflicts | 60.62        | 335,544,320          | 402,653,184   | 0              | Not Selected 1.88 of 8      | 74.42%   |
+| k1 naive          | 5910         | –                    | –             | –              | LG Throttle 236 of 250.39   | 2.65%    |
+| k2 coalesced      | 451          | –                    | –             | –              | LG Throttle 10.4 of 19.52   | 37.14%   |
+| k3 shared mem     | 323          | 2,684,354,560        | 3,221,225,472 | 0              | MIO Throttle 26.72 of 41.36 | 13.87%   |
+| k4 1D tiling      | 145          | 805,306,368          | 1,342,177,280 | 0              | MIO Throttle 6.02 of 15.68  | 30.86%   |
+| k5 2D tiling      | 74.4         | 167,772,160          | 738,197,504   | 301,989,888    | MIO Throttle 3.6 of 10.55   | 61.38%   |
+| k6 vectorized     | 69.3         | 134,217,728          | 671,088,640   | 268,435,456    | MIO Throttle 3.39 of 10.63  | 65.21%   |
+| k7 bank conflicts | 60.62        | 335,544,320          | 402,653,184   | 0              | Not Selected 1.88 of 8      | 74.42%   |
 
-- L1/TEX hit rate: 97.33% (k21), 94.98% (k23)
-- Benchmark binary, no profiler: 36 ms (k29), 34 ms (cuBLAS)
+- L1/TEX hit rate: 97.33% (k1), 94.98% (k2)
+- Benchmark binary, no profiler: 36 ms (k7), 34 ms (cuBLAS)
 
-## Wavefronts vs requests significance for the kernel performance
+## Wavefronts vs requests
+
+_Significance for the kernel performance._
 
 | Kernel | Duration, ms | Wavefronts, M | ms per M wavefronts |
 | ------ | ------------ | ------------- | ------------------- |
-| k23    | 451.9        | 4295          | 0.105               |
-| k30    | 447.1        | 4295          | 0.104               |
-| k25    | 323.2        | 3221          | 0.100               |
-| k31    | 345.9        | 3221          | 0.107               |
-| k26    | 145          | 1342          | 0.108               |
-| k27    | 74.4         | 738           | 0.101               |
-| k28    | 69.3         | 671           | 0.103               |
-| k29    | 60.6         | 403           | 0.151               |
+| k2     | 451.9        | 4295          | 0.105               |
+| k3a    | 447.1        | 4295          | 0.104               |
+| k3     | 323.2        | 3221          | 0.100               |
+| k3b    | 345.9        | 3221          | 0.107               |
+| k4     | 145          | 1342          | 0.108               |
+| k5     | 74.4         | 738           | 0.101               |
+| k6     | 69.3         | 671           | 0.103               |
+| k7     | 60.6         | 403           | 0.151               |
 
 ## References
 

@@ -5,3 +5,6 @@ title = 'Dmalt`s personal website'
 [caches]
   [caches.images]
     dir = ':cacheDir/images'
+
+[security]
+  enableInlineShortcodes = true
