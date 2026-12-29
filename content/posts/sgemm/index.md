@@ -48,7 +48,7 @@ Now, to the specifics of my setup:
   below.
 
 > [!IMPORTANT] NCU durations.
-> To make the results reproducible and to avoid the throttling issues, NCU
+> To make the results reproducible and to avoid thermal throttling issues, NCU
 > locks the GPU clock at the base rate (600 MHz in my reports vs the maximum of
 > 1590 MHz), so the durations should only be judged in comparison, not as
 > absolute numbers.
