@@ -81,9 +81,9 @@ _Diagnosing memory coalescing issues with sectors/request._
 <!-- prettier-ignore-end -->
 <!-- markdownlint-enable -->
 
-Running the naive kernel took 2.25 seconds on the T4 (Boehm's A6000 produced
-0.5s for comparison) -- very slow, no surprises there. Each of the \(4096^2\)
-output elements needs \(4096\) pairs of floats, so assuming no caching we load
+Running the naive kernel took 6.07 seconds on the T4 with the clock locked at
+the base rate -- very slow, no surprises there. Each of the \(4096^2\) output
+elements needs \(4096\) pairs of floats, so assuming no caching we load
 \(4096^3 \cdot 2 \cdot 4 \, \text{bytes} \approx 550 \, \text{GB}\) from DRAM.
 In addition, the access pattern for matrix `A` is not ideal: we load the
 elements that are placed in memory non-contiguously.
@@ -98,9 +98,6 @@ from the **Speed Of Light** section in NCU:
 | L1/TEX Cache Throughput [%] | 99.90 | SM Active Cycles [cycle] | 3543884231.05 |
 | L2 Cache Throughput [%]     |  1.17 | SM Frequency [Mhz]       |        585.00 |
 | DRAM Throughput [%]         |  0.94 | DRAM Frequency [Ghz]     |          5.00 |
-
-Note that the NCU-reported duration is much higher than 2.25 seconds coming
-from Boehm's profiling harness. That's the effect of profiling mentioned above.
 
 One thing that immediately catches the eye is that the kernel sits at 99.9%
 **L1/TEX Cache Throughput**. Let's take a look at the **Memory Chart** from the
