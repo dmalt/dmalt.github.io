@@ -82,13 +82,14 @@ _Diagnosing memory coalescing issues with sectors/request._
 <!-- markdownlint-enable -->
 
 Running the naive kernel took 2.25 seconds on the T4 (Boehm's A6000 produced
-0.5s for comparison) -- very slow, no surprises there. As explained by the
-original post, assuming zero caching we load 548 GB from DRAM. In addition, the
-access pattern for matrix `A` is not ideal: we load the elements that are
-placed in memory non-contiguously.
+0.5s for comparison) -- very slow, no surprises there. Each of the \(4096^2\)
+output elements needs \(4096\) pairs of floats, so assuming no caching we load
+\(4096^3 \cdot 2 \cdot 4 \, \text{bytes} \approx 550 \, \text{GB}\) from DRAM.
+In addition, the access pattern for matrix `A` is not ideal: we load the
+elements that are placed in memory non-contiguously.
 
 Let's look at the metrics to see if that explanation holds. Below is the table
-from the Speed Of Light section in NCU:
+from the **Speed Of Light** section in NCU:
 
 | Metric                      | Value | Metric                   |         Value |
 | --------------------------- | ----: | ------------------------ | ------------: |
@@ -102,17 +103,17 @@ Note that the NCU-reported duration is much higher than 2.25 seconds coming
 from Boehm's profiling harness. That's the effect of profiling mentioned above.
 
 One thing that immediately catches the eye is that the kernel sits at 99.9%
-L1/TEX cache throughput. Let's take a look at the Memory Chart from the 'Memory
-Workload Analysis' section:
+**L1/TEX Cache Throughput**. Let's take a look at the **Memory Chart** from the
+**Memory Workload Analysis** section:
 
 ![Memory graph](assets/21_naive_memory_graph.png)
 
 We see that the total hit rate for L1 is at 97.33%, so most of the GMEM
 accesses actually do get cached! Overall we load 18.13GB of traffic from GMEM
 to the on-chip memory, which is very significant, but nowhere near the
-potential 548 GB maximum.
+potential 550 GB maximum.
 
-Another thing to notice is that the DRAM throughput is a mere 0.96%. The global
+Another thing to notice is that the **DRAM Throughput** is a mere 0.96%. The global
 memory pipeline is barely doing anything! It tells us that those 18GB of global
 memory traffic are not really the bottleneck.
 
@@ -130,25 +131,25 @@ The answer hides in one of the NCU optimization suggestions:
 > represents about 94.4% of the total average of 250.4 cycles between issuing
 > two instructions.
 
-Let's take a look at the Warp State Statistics for the naive kernel:
+Let's take a look at the **Warp State Statistics** for the naive kernel:
 
 ![k1 warp state](assets/k21_warp_stats.png)
 
-We see that same 236 out of 250 cycles figure for the 'Stall LG Throttle'.
-What's 'LG Throttle'? To quote the Nvidia Developer blog on this, it's
+We see that same 236 out of 250 cycles figure for the **Stall LG Throttle**.
+What's LG Throttle? To quote the Nvidia Developer blog on this, it's
 
 > ... “average # of warps resident per issue cycle, waiting for a free entry in
 > the LSU instruction queue”. LSU is Load/Store Unit, one of the functional
 > units in a GPU SM.
 
 So the warps are stalled waiting for the LSU pipeline. This pipeline is the one
-that's responsible for the requests to L1. Let's check the Compute Workload
-Analysis section, which reports utilization of the pipes, including LSU:
+that's responsible for the requests to L1. Let's check the **Compute Workload
+Analysis** section, which reports utilization of the pipes, including LSU:
 
 ![k1 pipes](assets/k21_pipes.png)
 
-It sits at a mere 6.05%. Same number as we saw in the SOL table above for the
-Compute Throughput. The reason is that Compute Throughput is an aggregate
+It sits at a mere 6.05%. Same number as we saw in the **Speed Of Light** table above for
+**Compute (SM) Throughput**. The reason is that Compute Throughput is an aggregate
 metric - it reports the maximum among several other metrics, LSU being one of
 them.
 
@@ -157,10 +158,10 @@ we make too many requests to the LSU. But it's the one we're waiting for. What
 does it mean? Should be obvious, but it wasn't for me at the time. It means
 that we don't use it efficiently. And there's another metric pointing at this.
 
-If we look at the "Memory Workload Analysis" section and switch from 'Memory
-Chart' to 'Memory Tables' in the dropdown next to the section title, we'll see
-a whole bunch of stats in the L1/TEX Cache section. We're interested in the
-column called 'sectors/request'. For the 'Global Load' section it reads '16.5'.
+If we look at the **Memory Workload Analysis** section and switch from **Memory
+Chart** to **Memory Tables** in the dropdown next to the section title, we'll see
+a whole bunch of stats in the **L1/TEX Cache** table. We're interested in the
+column called **Sectors/Req**. For the **Global Load** row it reads 16.5.
 This is very high!
 
 To see why, we need to understand what a sector is and what a good memory access
@@ -199,7 +200,7 @@ So what happens is because of the uncoalesced memory access every request loadin
 elements of matrix A touches 8x the data it needs, causing every request to be slow,
 hence the low LSU throughput clogging up everything downstream.
 
-Coming back to the L1/TEX cache throughput of 99.9%. It's also the aggregate
+Coming back to the L1/TEX Cache Throughput of 99.9%. It's also the aggregate
 metric and, to tie it back to the sectors/request, I looked into what it's
 composed of and what is the primary limiting one. It can be done similar to
 this:
@@ -227,7 +228,7 @@ The output I got was as follows:
 So the actual metric that's at 99.9% is
 `tpc__l1tex_data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_active` and it
 measures the LSU pipeline utilization inside the L1 unit. As you see, it all agrees
-with the LG Throttle we saw from the Warp State Statistics.
+with the LG Throttle we saw from the **Warp State Statistics**.
 
 Note that the metric mentions 'wavefronts'. Let's use this as an excuse to define
 wavefronts here since they'll play an important role later.
@@ -295,15 +296,15 @@ After the fix we see more than a 13x improvement in the kernel duration: from
 6s to 451 ms (NCU times). The metrics that we observed earlier
 also look much better now:
 
-- SM Throughput: `6.05% -> 79.2%` (Bounded now by memory throughput, same `79.2%`)
+- Compute (SM) Throughput: `6.05% -> 79.2%` (Bounded now by memory throughput, same `79.2%`)
 - DRAM Throughput: `0.96% -> 12.27%`
 - L1/TEX Cache Throughput: `99.9 % -> 79.35%`
-- Global Load Sectors/req: `16.5 -> 2.5`
-- Issued warp per scheduler: `0.03 -> 0.41`
+- Global Load Sectors/Req: `16.5 -> 2.5`
+- Issued Warp Per Scheduler: `0.03 -> 0.41`
 - Warp Cycles Per Issued Instruction: `250.39 -> 19.52 cycles`
 - Stall LG Throttle: `236 -> 10.4 cycles`
 - L1 <- L2 memory traffic: `60 -> 17 GB`
-- Compute Workload Analysis: FMA: `2.65 -> 37.14`
+- FMA pipe utilization: `2.65 -> 37.14`
 - LSU pipe utilization: `6.05% -> 79.2%`
 
 They all point to the same thing: the coalescing fix worked. The Global Loads now
@@ -342,16 +343,16 @@ hell? Let's check the metrics.
 
 ### Global memory access patterns are not the issue
 
-First, from the Warp State Statistics we see that the limiting factor is not
-`Stall LG Throttle` anymore. Instead it's `Stall MIO Throttle` at 26.72 cycles
-(MIO is the pipeline concerning the shared memory among other things). Warp
-Cycles Per Issued Instruction also worsened to 41.36 cycles. So for the warps stalls
+First, from the **Warp State Statistics** we see that the limiting factor is not
+**Stall LG Throttle** anymore. Instead it's **Stall MIO Throttle** at 26.72 cycles
+(MIO is the pipeline concerning the shared memory among other things). **Warp
+Cycles Per Issued Instruction** also worsened to 41.36 cycles. So for the warps stalls
 we went from 10.4/19.52 (LG) to 26.72/41.36 (MIO) cycles -- much worse!
 
 On the other hand, we see that the total number of instructions went down from
 17.7G to 6G suggesting that we're doing less work now - almost 3-fold.
 
-Looking at the Memory Workload charts for the coalesced kernel (k2) and the
+Looking at the **Memory Chart** for the coalesced kernel (k2) and the
 shared memory one (k3) we also see far fewer requests to the shared memory:
 
 ![K2 memory workload](assets/k23_memory_workload.png)
@@ -779,8 +780,8 @@ Another puzzling thing is that despite the number of requests to SMEM being
 significantly higher for k3b vs k3 (3.22 G vs 2.68 G) performance stays roughly
 on par: 345 ms vs 323 ms. How can this be? The reason is that requests don't
 necessarily measure the same amount of work. This is where the concept of a
-wavefront comes in handy again. Let's dig into the 'Memory Workload
-Analysis/Memory tables' section to see how many wavefronts those requests
+wavefront comes in handy again. Let's dig into the **Memory Workload
+Analysis → Memory Tables** section to see how many wavefronts those requests
 generated for our kernels:
 
 | kernel | Requests   | Wavefronts |
@@ -831,14 +832,14 @@ And that indeed holds!
 Kernel duration improved to 145 ms. We also see far fewer requests to SMEM
 (805 306 368 for the Shared Load with 1 342 177 280 wavefronts).
 
-Instruction statistics for the first time show floating point operations as
+**Instruction Statistics** for the first time show floating point operations as
 the most prominent type:
 
 ![k4 instruction statistics](assets/k26_instruction_stats.png)
 
-MIO throttle is still the leading cause of stalls, but the metrics are much
-better: 6.02 cycles out of 15.68 cycles in total Warp Cycles Per Issued
-Instruction. It hints towards the next optimization: easing the shared memory load
+**Stall MIO Throttle** is still the leading cause of stalls, but the metrics are much
+better: 6.02 cycles out of 15.68 cycles in total **Warp Cycles Per Issued
+Instruction**. It hints towards the next optimization: easing the shared memory load
 even further with 2D blocktiling.
 
 ![k4 warp stalls](assets/k26_warp_stalls.png)
@@ -972,11 +973,11 @@ wavefronts - to 738197504 (-45.00% vs k4). Interestingly, for the first time we 
 conflicts on the shared loads, 301 989 888 in total.
 This will be the main theme of the final kernel, so let's see where they come from.
 
-Bank conflicts can be examined on a per-line basis in the "Source" tab:
+Bank conflicts can be examined on a per-line basis in the **Source** tab:
 
 ![k5 bank conflicts](assets/k27_bank_conflicts_per_line.png)
 
-The metric that shows the bank conflicts is called "L1 Wavefronts Shared Excessive".
+The metric that shows the bank conflicts is called **L1 Wavefronts Shared Excessive**.
 Excessive wavefronts are indeed what results from the bank conflicts: whenever
 a conflict occurs, the work is split into non-conflicting parts and queued up.
 
@@ -1054,8 +1055,8 @@ for (int iTN = 0; iTN < TN; ++iTN) {
 }
 ```
 
-And the most important part, the warp stalls are significantly reduced, but MIO
-Throttle remains the main warp stalling factor:
+And the most important part, the warp stalls are significantly reduced, but
+**Stall MIO Throttle** remains the main warp stalling factor:
 
 ![k5 warp stalls](assets/k27_warp_stalls.png)
 
@@ -1090,7 +1091,7 @@ And for `regTM[iTM] = As[iDot * BM + tRow * TM + iTM];` the instructions
 are scattered and interleaved with those for the other lines, but all of the
 `LDS` ones appear in the `LDS.U.128` form.
 
-Our most important metric so far, the MIO Throttle stall, is down by 6% to 3.39
+Our most important metric so far, **Stall MIO Throttle**, is down by 6% to 3.39
 and is still the main stall reason (see the figure below).
 Shared-load requests drop by 20% (168M → 134M) but wavefronts only by 9% (738M
 → 671M). Note the correlation with the speedup of 6.91%.
@@ -1103,7 +1104,7 @@ responsible are the same, except the `As` stores are now split:
 
 ![k6 bank conflicts](assets/k28_bank_conflicts_per_line.png)
 
-So, since the MIO throttle is still the main issue, the bank conflicts look
+So, since the MIO Throttle is still the main issue, the bank conflicts look
 like an obvious next target to tackle it.
 
 But first, let's napkin-math the number of shared-load wavefronts and see if we
@@ -1181,7 +1182,7 @@ In total, we get 32 + 128 = 160 wavefronts per warp per K-step. With 4096^2 /
 671088640 -- exactly the measured number, which confirms both assumptions. NCU
 counts 4 of the 8 `Bs` wavefronts per instruction as bank conflicts: `4 * 16 *
 512 * 8192 = 268435456`, exactly the reported number of shared-load bank
-conflicts in the 'Memory Workload Analysis' section. Those are what we're going
+conflicts in the **Memory Workload Analysis** section. Those are what we're going
 after next.
 
 One important observation from this math: a wavefront reads at most 32 floats,
@@ -1200,18 +1201,18 @@ kernels slower on his A6000. In my experiments on a T4, however, resolving the
 bank conflicts resulted in a 12% boost from 69.3 down to 60.62 ms.
 
 And for the first time we see that SMEM is not the main cause of the warp
-stalls! MIO throttle at 1.3 cycles subsided to "Stall Not Selected"
-with 1.88 cycles out of 8 warp cycles per issued instruction:
+stalls! **Stall MIO Throttle** at 1.3 cycles subsided to **Stall Not Selected**
+with 1.88 cycles out of 8 **Warp Cycles Per Issued Instruction**:
 
 ![k7 warp stalls](assets/k29_warp_stalls.png)
 
 > [!NOTE]
-> "Stall Not Selected" means that the warp was ready, but another warp was
+> Stall Not Selected means that the warp was ready, but another warp was
 > selected instead. It's not really a stall. [Nvidia docs on
 > this](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#warp-stall-reasons)
 
-Regarding the bank conflicts themselves, we see from the "Memory Workload
-Analysis / Shared Memory" tables that for the shared loads they are gone
+Regarding the bank conflicts themselves, we see from the **Memory Workload
+Analysis → Memory Tables → Shared Memory** table that for the shared loads they are gone
 completely:
 
 |                    | ... | Bank Conflicts       |
@@ -1226,7 +1227,7 @@ completely:
 At the same time, the Shared Store conflicts are up by 100%. Shared stores are
 not the problem however: those are the minority -- total is still down by 88%.
 
-For curiosity let's look at "L1 Wavefronts Shared Excessive" metric to see
+For curiosity let's look at the **L1 Wavefronts Shared Excessive** metric to see
 where the shared store conflicts originate from:
 
 ![k7 bank conflicts](assets/k29_bank_conflicts_per_line.png)
@@ -1270,16 +1271,16 @@ another 25% duration cut should be theoretically possible.
 
 ![k7 pipes utilization](assets/k29_pipes.png)
 
-What's holding us back? Let's take another look at the warp stall statistics:
+What's holding us back? Let's take another look at the **Warp State Statistics**:
 
 ![k7 warp stalls](assets/k29_warp_stalls.png)
 
 We see that even though MIO Throttle is not at the top anymore, it's still the
-top stall reason we can do something about. Indeed, 'Stall Not Selected' is
-not really a stall, as we discussed earlier, and 'Stall Math Pipe Throttle' is what
+top stall reason we can do something about. Indeed, Stall Not Selected is
+not really a stall, as we discussed earlier, and **Stall Math Pipe Throttle** is what
 we should see on top for the compute-bound kernel (which SGEMM is).
 
-'MIO Throttle' really boils down to two things:
+MIO Throttle really boils down to two things:
 
 1. how many SMEM instructions we execute
 2. how much time each one takes
@@ -1445,8 +1446,8 @@ their `float4`s. This unties our hands for setting `TN` to any multiple of 4.
 #### Base case: k8
 
 Implementing the ideas above gives us the k8 kernel. The duration compared to
-k7 is -9.34% (56.46 ms vs 62.28 ms). We also see that Stall MIO Throttle has
-sunk to the 7th place in the Warp State Statistics leaderboard with a 50%
+k7 is -9.34% (56.46 ms vs 62.28 ms). We also see that **Stall MIO Throttle** has
+sunk to the 7th place in the **Warp State Statistics** leaderboard with a 50%
 decrease in the stall cycles (0.64 vs 1.3 for k7):
 
 ![k8 warp stalls](assets/k40_warp_stalls.png)
@@ -1465,7 +1466,7 @@ regarding the MIO pipe optimization.
 
 One more thing to notice is that **Warp Cycles Per Issued Instruction**
 slightly increased: 8.39 (+3.93%). Together with the 12.63% total instructions
-drop, as reported by the **Instruction Statistics -> Executed Instructions** we
+drop, as reported by the **Instruction Statistics → Executed Instructions** we
 can conclude that the performance improvement stems from having significantly fewer
 instructions, each of which is slightly more expensive.
 
@@ -1483,7 +1484,7 @@ increased thread tile width from 8 to 16, more on it below.
 
 Looking at the metrics, we could also convince ourselves that this change makes
 sense. From the k8 warp stalls figure we see that the third place is now
-occupied by the **Long Scoreboard**, which means stalls on the global memory
+occupied by **Stall Long Scoreboard**, which means stalls on the global memory
 access. An easy way we could try to handle this without affecting a lot of
 other things is increasing the block tile width `BK`: we issue
 more `LDG` instructions to the global memory before each `__syncthreads()`, so we're
@@ -1492,16 +1493,16 @@ able to hide more of the latency.
 Let's look at the metrics for k8a. Compared to k8 the duration actually increased
 a little: it's at 56.77 ms vs 56.46 ms for k8. So the change didn't translate into
 any significant improvement. However, looking at the **Warp State Statistics** we
-see that **Stall Long Scoreboard** and **Stall Barrier** both improved:
+see that Stall Long Scoreboard and **Stall Barrier** both improved:
 
 ![k8a warp stalls](assets/k41_warp_stalls.png)
 
 At the same time, the number of issued instructions (**Instruction Statistics
--> Executed Instructions**) and **Warp Cycles Per Issued Instruction** stayed
+→ Executed Instructions**) and Warp Cycles Per Issued Instruction stayed
 roughly the same: -1.46% and +2.01% respectively, which agrees with the lack of
 gains.
 
-Let's note that **Stall MIO Throttle** is again the top actionable stall. It's only
+Let's note that Stall MIO Throttle is again the top actionable stall. It's only
 surpassed by:
 
 - **Stall Not Selected** -- not really a stall, as we've discussed a few times
@@ -1511,7 +1512,7 @@ surpassed by:
   pipe', so same
 - **Selected** -- also not a stall
 
-So again, **MIO Throttle** is the target.
+So again, MIO Throttle is the target.
 
 #### Bitter warptile: k8b {#k8b}
 
@@ -1551,7 +1552,7 @@ twice as large and square at 64 x 64 elements.
 Let's now see how it performs. The duration for `k8b` is at 54.10 ms, which is
 4.7% faster than `k8a` and almost the same as Boehm's `k10`, which sits at 53.97 ms.
 
-From the **Compute Workload Analysis/Pipe Utilization** we see that the speedup
+From the **Compute Workload Analysis → Pipe Utilization** we see that the speedup
 roughly matches the increase in the math pipe utilization: it's 85% vs 81.43%
 for `k8a`, which is a 4.4% improvement (see below, `k8b` - blue, `k8a` -
 green).
@@ -1575,7 +1576,7 @@ $$
 This is the absolute minimum number of cycles necessary for the SGEMM kernel to
 complete. But the measured number of cycles for `k8a` is 32.7M, giving a delta
 of \(32.7 - 26.85 = 5.85M\). Most of these extra cycles have to come from
-waiting on the data to arrive: MIO throttle or the in-flight shared memory
+waiting on the data to arrive: MIO Throttle or the in-flight shared memory
 requests.
 
 Now, increasing the warptile size in effect means that instead of having 4 wide
@@ -1593,7 +1594,7 @@ accumulating the results of the outer products and doubling the warptile
 once more would require at least \(16 \cdot 16 = 256\) registers.
 
 One last thing to say about `k8b`. Looking at the **Warp State
-Statistics/Warp Cycles Per Issued Instruction** we see that it dropped to 6.14
+Statistics → Warp Cycles Per Issued Instruction** we see that it dropped to 6.14
 cycles compared to 8.56 for `k8a` - by 28.28%. This might seem like an
 improvement but in reality it's not, because for `k8b` the drop in stalls is
 caused by the decrease in occupancy: 37% vs 50% for `k8a`. The reason behind this
@@ -1615,13 +1616,13 @@ Per Issued Instruction** is at 6.88. It approaches the value for `k8b` (6.14 cyc
 while being at the same occupancy as `k8a` (50%), suggesting that the instructions
 are packed for the scheduler in a much more efficient manner.
 
-And the **Warp Stall** graph for the cuBLAS kernel looks as follows:
+And the **Warp State** graph for the cuBLAS kernel looks as follows:
 
 ![k0 warp stalls](./assets/k0_warp_stalls.png)
 
-The MIO Throttle on the figure above sits at a mere 0.12 cycles.
+**Stall MIO Throttle** on the figure above sits at a mere 0.12 cycles.
 
-Finally, looking at the **Memory Workload Analysis/Memory Tables** we see that
+Finally, looking at the **Memory Workload Analysis → Memory Tables** we see that
 the number of requests to the shared memory matches that of `k8a` at 135M (vs
 100M for `k8b`), but that results in far fewer wavefronts: 269M (vs 402M for
 `k8a` and 335M for `k8b`). This suggests two things:
