@@ -30,9 +30,12 @@ To marry the GUI with running the kernels in the cloud I used a split setup:
 - download the profiler's reports
 - analyze them locally using the NCU UI
 
-I analyzed the profiling metrics together with Claude Code, constantly
-cross-checking my understanding of what's going on. I also used it to analyze
-and annotate the kernels' SASS.
+I analyzed the profiling metrics together with Claude, constantly
+cross-checking my understanding of what's going on. This AI ping-pong proved to
+be very fruitful: because I aimed at fully understanding the underlying
+mechanics, any inconsistencies in Claude's reasoning eventually surfaced. This
+approach bootstrapped the understanding for both of us. I also used it to
+analyze and annotate the kernels' SASS.
 
 Here are some of the setup details:
 
@@ -49,7 +52,7 @@ Here are some of the setup details:
 > 1590 MHz), so the durations should only be judged in comparison, not as
 > absolute numbers.
 
-The details on the Turing architecture implemented in T4 can be found in the
+The details on the Turing architecture implemented in T4 can be found in
 [NVIDIA's whitepaper](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf).
 
 ## Naive kernel (k1)
