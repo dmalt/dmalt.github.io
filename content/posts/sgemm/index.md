@@ -81,6 +81,12 @@ _Diagnosing memory coalescing issues with sectors/request._
 <!-- prettier-ignore-end -->
 <!-- markdownlint-enable -->
 
+The naive kernel is what anyone would expect: a triple nested loop, except that
+the two outer loops are replaced by threads. Each thread computes one output
+element: it iterates over the inner dimension `K` and accumulates the dot product
+of a row of `A` and a column of `B` (click _> Full code: k1_naive_ just below the
+section header to see the implementation).
+
 Running the naive kernel took 6.07 seconds on the T4 with the clock locked at
 the base rate -- very slow, no surprises there. Each of the \(4096^2\) output
 elements needs \(4096\) pairs of floats, so assuming no caching we load
@@ -89,7 +95,7 @@ In addition, the access pattern for matrix `A` is not ideal: we load the
 elements that are placed in memory non-contiguously.
 
 Let's look at the metrics to see if that explanation holds. Below is the table
-from the **Speed Of Light** section in NCU:
+from the **GPU Speed Of Light Throughput** section in NCU:
 
 | Metric                      | Value | Metric                   |         Value |
 | --------------------------- | ----: | ------------------------ | ------------: |
@@ -100,19 +106,20 @@ from the **Speed Of Light** section in NCU:
 | DRAM Throughput [%]         |  0.94 | DRAM Frequency [Ghz]     |          5.00 |
 
 One thing that immediately catches the eye is that the kernel sits at 99.9%
-**L1/TEX Cache Throughput**. Let's take a look at the **Memory Chart** from the
-**Memory Workload Analysis** section:
+**L1/TEX Cache Throughput** -- we are almost capped! Let's take a look at the
+**Memory Workload Analysis -> Memory Chart** section to diagnose further:
 
 ![Memory graph](assets/21_naive_memory_graph.png)
 
-We see that the total hit rate for L1 is at 97.32%, so most of the GMEM
+We see that **L1/TEX Cache Hit Rate** is at 97.32%, so most of the GMEM
 accesses actually do get cached! Overall we load 18.12GB of traffic from GMEM
-to the on-chip memory, which is very significant, but nowhere near the
-potential 550 GB maximum.
+to the on-chip memory, which is significant, but nowhere near the potential 550
+GB maximum.
 
-Another thing to notice is that the **DRAM Throughput** is a mere 0.94%. The global
-memory pipeline is barely doing anything! It tells us that those 18GB of global
-memory traffic are not really the bottleneck.
+Another thing to notice is that the **GPU Speed Of Light Throughput -> DRAM
+Throughput** is a mere 0.94%. The global memory pipeline is barely doing
+anything! It tells us that those 18GB of global memory traffic are not really
+the bottleneck.
 
 The answer hides in one of the NCU optimization suggestions:
 
@@ -128,7 +135,9 @@ The answer hides in one of the NCU optimization suggestions:
 > represents about 94.4% of the total average of 250.4 cycles between issuing
 > two instructions.
 
-Let's take a look at the **Warp State Statistics** for the naive kernel:
+TL;DR: out of 250 cycles the L1 cache instruction queue is full for 236.4
+cycles on average and we're stalling behind it. Let's take a look at the **Warp
+State Statistics** for the naive kernel:
 
 ![k1 warp state](assets/k21_warp_stats.png)
 
@@ -145,16 +154,16 @@ Analysis** section, which reports utilization of the pipes, including LSU:
 
 ![k1 pipes](assets/k21_pipes.png)
 
-It sits at a mere 6.05%. Same number as we saw in the **Speed Of Light** table above for
-**Compute (SM) Throughput**. The reason is that Compute Throughput is an aggregate
-metric - it reports the maximum among several other metrics, LSU being one of
-them.
+It sits at a mere 6.05%. Same number as we saw in the **GPU Speed Of Light
+Throughput** table above for **Compute (SM) Throughput**. The reason is that
+Compute Throughput is an aggregate metric - it reports the maximum among
+several other metrics, LSU being one of them.
 
 But the important part is that LSU is nowhere near saturation. So it's not like
-we make too many requests to the LSU. But it's the one we're waiting for. What
-does it mean? Should be obvious, but it wasn't for me at the time. It means
-that we don't use it efficiently. And there's another metric pointing at this.
+we make too many requests to the LSU. But it's still the pipe we're waiting
+for. What does it mean? Every request takes a long time to process.
 
+There's another metric pointing at this.
 If we look at the **Memory Workload Analysis** section and switch from **Memory
 Chart** to **Memory Tables** in the dropdown next to the section title, we'll see
 a whole bunch of stats in the **L1/TEX Cache** table. We're interested in the
@@ -779,7 +788,7 @@ significantly higher for k3b vs k3 (3.22 G vs 2.68 G) performance stays roughly
 on par: 354 ms vs 331 ms. How can this be? The reason is that requests don't
 necessarily measure the same amount of work. This is where the concept of a
 wavefront comes in handy again. Let's dig into the **Memory Workload
-Analysis → Memory Tables** section to see how many wavefronts those requests
+Analysis -> Memory Tables** section to see how many wavefronts those requests
 generated for our kernels:
 
 | kernel | Requests   | Wavefronts |
@@ -1091,8 +1100,8 @@ are scattered and interleaved with those for the other lines, but all of the
 
 Our most important metric so far, **Stall MIO Throttle**, is down by 35% to 2.35
 and is still the main stall reason (see the figure below).
-Shared-load requests drop by 20% (168M → 134M) but wavefronts only by 9% (738M
-→ 671M). Note the correlation with the speedup of 7.3%.
+Shared-load requests drop by 20% (168M -> 134M) but wavefronts only by 9% (738M
+-> 671M). Note the correlation with the speedup of 7.3%.
 
 ![k6 warp stalls](assets/k28_warp_stalls.png)
 
@@ -1210,7 +1219,7 @@ with 1.87 cycles out of 8.07 **Warp Cycles Per Issued Instruction**:
 > this](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#warp-stall-reasons)
 
 Regarding the bank conflicts themselves, we see from the **Memory Workload
-Analysis → Memory Tables → Shared Memory** table that for the shared loads they are gone
+Analysis -> Memory Tables -> Shared Memory** table that for the shared loads they are gone
 completely:
 
 |                    | ... | Bank Conflicts       |
@@ -1464,7 +1473,7 @@ regarding the MIO pipe optimization.
 
 One more thing to notice is that **Warp Cycles Per Issued Instruction**
 slightly increased: 8.41 (+4.20%). Together with the 13.15% total instructions
-drop, as reported by the **Instruction Statistics → Executed Instructions** we
+drop, as reported by the **Instruction Statistics -> Executed Instructions** we
 can conclude that the performance improvement stems from having significantly fewer
 instructions, each of which is slightly more expensive.
 
@@ -1496,7 +1505,7 @@ see that Stall Long Scoreboard and **Stall Barrier** both improved:
 ![k8a warp stalls](assets/k41_warp_stalls.png)
 
 At the same time, the number of issued instructions (**Instruction Statistics
-→ Executed Instructions**) and Warp Cycles Per Issued Instruction stayed
+-> Executed Instructions**) and Warp Cycles Per Issued Instruction stayed
 roughly the same: -1.46% and +1.85% respectively, which agrees with the lack of
 gains.
 
@@ -1550,7 +1559,7 @@ twice as large and square at 64 x 64 elements.
 Let's now see how it performs. The duration for `k8b` is at 54.32 ms, which is
 4.3% faster than `k8a` and almost the same as Boehm's `k10`, which sits at 53.93 ms.
 
-From the **Compute Workload Analysis → Pipe Utilization** we see that the speedup
+From the **Compute Workload Analysis -> Pipe Utilization** we see that the speedup
 roughly matches the increase in the math pipe utilization: it's 84.94% vs 81.41%
 for `k8a`, which is a 4.3% improvement (see below, `k8b` - blue, `k8a` -
 green).
@@ -1592,7 +1601,7 @@ accumulating the results of the outer products and doubling the warptile
 once more would require at least \(16 \cdot 16 = 256\) registers.
 
 One last thing to say about `k8b`. Looking at the **Warp State
-Statistics → Warp Cycles Per Issued Instruction** we see that it dropped to 6.15
+Statistics -> Warp Cycles Per Issued Instruction** we see that it dropped to 6.15
 cycles compared to 8.56 for `k8a` - by 28.21%. This might seem like an
 improvement but in reality it's not, because for `k8b` the drop in stalls is
 caused by the decrease in occupancy: 37% vs 50% for `k8a`. The reason behind this
@@ -1620,7 +1629,7 @@ And the **Warp State** graph for the cuBLAS kernel looks as follows:
 
 **Stall MIO Throttle** on the figure above sits at a mere 0.12 cycles.
 
-Finally, looking at the **Memory Workload Analysis → Memory Tables** we see that
+Finally, looking at the **Memory Workload Analysis -> Memory Tables** we see that
 the number of requests to the shared memory matches that of `k8a` at 135M (vs
 100M for `k8b`), but that results in far fewer wavefronts: 269M (vs 403M for
 `k8a` and 336M for `k8b`). This suggests two things:
