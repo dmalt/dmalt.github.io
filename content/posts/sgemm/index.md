@@ -365,15 +365,17 @@ _Shifting the bottleneck and how the intuition fails us._
 
 {{< kernel.inline "k3_shared_mem" />}}
 
-What Boehm does next is lay out the global memory access textbook
-argument. He argues that since all our loads are to the global memory and
-global memory loads are awfully slow, we can make use of the fact that
-most of the data for SGEMM is being reused and preload the reused matrix blocks
-into SMEM.
+The standard next step here is to lay out the textbook argument about how
+global memory is extremely slow and introduce the shared memory buffer to store
+the chunks of `A` and `B` before computing the dot products, relying on the
+fact that the elements of `A` and `B` are highly reusable (for the N x N matrices
+each element of `A` is used N times).
 
-We saw, however, that most of the data traffic is served from L1 cache, which is
-physically already located in the same place as SMEM. So preloading the data
-into the shared memory should bring about no performance improvement, right?
+But is it what we need? We've just seen that most of our loads are served by
+the L1 cache, which physically is the same memory as SMEM. And our problem is
+the number of requests: the inner loop still loads one element of A and one of
+B per iteration, so there should be just as many of them. So preloading the
+data into the shared memory should bring no performance improvement, right?
 
 Well, it still does! The shared memory blocking kernel is about 40% faster: the
 duration shrinks from 460.32ms to 331.04ms, so it's not insignificant. What the
