@@ -391,21 +391,25 @@ cycles (MIO is the pipeline concerning the shared memory among other things).
 the warps stalls we went from 10.4/19.38 (LG) to 26.73/41.30 (MIO) cycles --
 much worse!
 
-On the other hand, we see that the total number of instructions went down from
-17.7G to 6G suggesting that we're doing less work now - almost 3-fold.
+So how can it be faster? These are cycles _per instruction_, and the total
+number of instructions went down from 17.7G to 6G. Each one takes 2.1x longer,
+but there are almost 3x fewer of them, which gives the 1.4x speedup we see.
 
-Looking at the **Memory Chart** for the coalesced kernel (k2) and the
-shared memory one (k3) we also see far fewer requests to the shared memory:
+We know that k2 was limited by the number of memory load requests, so let's
+check if those went down too, by comparing the **Memory Charts**. In k2 the
+inner loop reads from L1, in k3 from the shared memory, so on the charts we
+need to look at different arrows (highlighted). But physically it's the same
+memory, so we should expect a request to cost about the same in both cases.
+What can differ is how many requests we send:
 
-![K2 memory workload](assets/k23_memory_workload.png)
+![K2 memory workload](assets/k2_memory_workload.png)
 
 ---
 
-![K3 memory workload](assets/k25_memory_workload.png)
+![K3 memory workload](assets/k3_memory_workload.png)
 
-We already know that L1 and Shared memory are effectively the same thing, and
-the number of requests went down from 4.3G to 2.68G. Provided that we already
-know that the global memory traffic is not the issue, that must be it!
+And it does: the number of requests went down from 4.3G to 2.68G. We already
+know that the global memory traffic is not the issue, so that must be it!
 
 ### SMEM SASS instructions
 
