@@ -163,24 +163,37 @@ But the important part is that LSU is nowhere near saturation. So it's not like
 we make too many requests to the LSU. But it's still the pipe we're waiting
 for. What does it mean? Every request takes a long time to process.
 
+NCU again gives us a hint:
+
+> The memory access pattern for global loads from L1TEX might not be optimal. On
+> average, only 4.0 of the 32 bytes transmitted per sector are utilized by each
+> thread. This could possibly be caused by a stride between threads.
+
+It's trying to tell us that for each 4 bytes that we actually need from L1TEX,
+we load 32.
+
+To see why, we need to understand what a good memory access pattern should look
+like. When we fetch data from L1, the access is structured in 32-byte blocks
+(or 8 fp32 numbers), called sectors. Instructions to load the data from the
+memory are organized per-warp, so for 32 lanes in a warp we are requesting 32
+floating point numbers from L1. If these numbers are contiguous in memory, we
+would touch 4 sectors to access 32 fp32 numbers: 4 sectors, 8 fp32's in each.
+Such an access is called _coalesced_. If they are not, however, we would touch
+up to 32 sectors in the worst case. And whenever we touch a sector on L1, the
+whole sector gets moved.
+
+> [!NOTE] Sectors and broadcasting
+> The lanes don't have to request different numbers of course: some numbers
+> could repeat, ultimately all 32 of them. In this case we don't need as
+> many sectors; but 1 sector (or 8 fp32s) per request is a bare minimum.
+
 There's another metric pointing at this.
 If we look at the **Memory Workload Analysis** section and switch from **Memory
 Chart** to **Memory Tables** in the dropdown next to the section title, we'll see
 a whole bunch of stats in the **L1/TEX Cache** table. We're interested in the
 column called **Sectors/Req**. For the **Global Load** row it reads 16.5.
-This is very high!
-
-To see why, we need to understand what a sector is and what a good memory access
-pattern should look like. When we fetch data from L1, the access is
-structured in 32-byte blocks (or 8 fp32 numbers), called sectors. Instructions
-to load the data from the memory are organized per-warp, so for 32 lanes in
-a warp we are requesting 32 floating point numbers from L1. If these numbers are
-contiguous in memory, we would touch 4 sectors to access 32 numbers. If they
-are not, however, we would touch up to 32 sectors in the worst case. And whenever
-we touch a sector on L1, the whole sector gets moved. So in our case of average
-16.5 sectors per request we effectively touch 4.125 times more data than needed.
-This is the manifestation of the uncoalesced memory access mentioned in
-Boehm's longread.
+This is very high! Again, ideally we should touch at most 4 if all the requested
+numbers are different.
 
 Let's see where this number comes from. Here's how we multiply a row of A by a column
 of B:
@@ -237,7 +250,7 @@ measures the LSU pipeline utilization inside the L1 unit. As you see, it all agr
 with the LG Throttle we saw from the **Warp State Statistics**.
 
 Note that the metric mentions 'wavefronts'. Let's use this as an excuse to define
-wavefronts here since they'll play an important role later.
+wavefronts here since they'll play an important role later on:
 
 > Wavefront is a unique "work package" generated at the end of the processing
 > stage for requests.
@@ -246,8 +259,8 @@ Importantly, when a warp generates a request, each request means at least one
 wavefront, but the opposite is not necessarily true -- one request can also
 translate into multiple wavefronts.
 
-Back to our business. To conclude, the detailed metrics-grounded breakdown of
-what happens is as follows.
+Now, back to our business. To conclude, the detailed metrics-grounded breakdown
+of what happens is as follows:
 
 - We try to load way too much from GMEM
 - Most of the GMEM traffic gets cached in L1
@@ -256,9 +269,6 @@ what happens is as follows.
 - This in turn generates an elevated number of wavefronts
 - The wavefronts flood the LSU unit inside L1, causing the 99.9% utilization
   and very long warp stalls.
-
-Or at least I think that's what happens: some of the things, like how
-sectors/request translate into the wavefronts, I can't directly ascertain.
 
 ## Coalesced kernel (k2, k2a)
 
