@@ -414,23 +414,37 @@ know that the global memory traffic is not the issue, so that must be it!
 ### SMEM SASS instructions
 
 Let's try to calculate naively how many SMEM requests our kernel needs for a
-`4096x4096` matrix multiplication. First, the inner loop is 4096 iterations,
-and inside we need to load elements of A and B, from L1 in case of k2 and from
-SMEM in case of k3. Then there are `4096^2` such loops, one per output
-element, so `4096^3 * 2`, and that total must be divided by 32, since the
-requests are formed per warp. That gives `4096^3 * 2 / 32 = 4 294 967 296` -
-our 4.3 G for k2 up to a small delta. The same should be true for k3, but its
-number of requests is almost 2 times lower! Let's take this inner loop of the kernel
+\(4096 \times 4096\) matrix multiplication. First, the inner `iDot` loop is
+`K=4096` iterations, and inside we need to load elements of A and B, from L1 in
+case of k2 and from SMEM in case of k3. In case of k3 it happens in blocks but
+the point still holds:
 
 ```cpp
-...
-for (int iDot = 0; iDot < BLOCKSIZE; iDot++) {
-  acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];
+for (int iDot = 0; iDot < K; iDot++) {
+  acc += A[tRow * K + iDot] * B[iDot * N + tCol];
 }
-...
 ```
 
-and see the SASS code that the compiler generated for it in k3. The
+Then there are \(4096^2\) such loops, one per output element, with two loads per
+iteration: \(4096^3 \cdot 2\) in total. That must be divided by 32, since the
+requests are formed per warp, which gives \(4096^3 \cdot 2 / 32 =
+4{,}294{,}967{,}296\) - our 4.3 G for k2 up to a small delta. The same should
+be true for k3, but its number of requests is 1.6 times lower!
+
+Let's take the same snippet from the k3 kernel (we go in blocks now, don't be
+surprised):
+
+```cpp
+for (int bkIdx = 0; bkIdx < K; bkIdx += BLOCKSIZE) {
+  ...
+  for (int iDot = 0; iDot < BLOCKSIZE; iDot++) {
+    acc += As[tRow * BLOCKSIZE + iDot] * Bs[iDot * BLOCKSIZE + tCol];
+  }
+  ...
+}
+```
+
+and see the SASS code that the compiler generated for its inner loop. The
 instructions below are grouped and annotated by Claude for readability; it's
 not the compiler's order. Note also that the `BLOCKSIZE` we statically define in
 the code is 32.
