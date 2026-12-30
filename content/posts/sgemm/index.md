@@ -365,12 +365,12 @@ _Shifting the bottleneck and how the intuition fails us._
 
 {{< kernel.inline "k3_shared_mem" />}}
 
-The standard next step here is to lay out the textbook argument about how
-global memory is extremely slow and introduce the shared memory buffer to store
-the chunks of `A` and `B` before computing the dot products, relying on the
-fact that the elements of `A` and `B` are highly reusable (for the N x N
-matrices each element of `A` is used N times). This is what Boehm does in his
-worklog and I follow him here with my kernel 3.
+The standard next step here is to lay out the textbook data locality argument:
+the global memory is extremely slow, so we introduce the shared
+memory buffer to store the chunks of `A` and `B` before computing the dot
+products, relying on the fact that the elements of `A` and `B` are highly
+reusable (for the N x N matrices each element of `A` is used N times). This is
+what Boehm does in his worklog and I follow him there with my kernel 3.
 
 But is it what we need? We've just seen that most of our loads are served by
 the L1 cache, which physically is the same memory as SMEM. And our problem is
@@ -416,8 +416,7 @@ know that the global memory traffic is not the issue, so that must be it!
 Let's try to calculate naively how many SMEM requests our kernel needs for a
 \(4096 \times 4096\) matrix multiplication. First, the inner `iDot` loop is
 `K=4096` iterations, and inside we need to load elements of A and B, from L1 in
-case of k2 and from SMEM in case of k3. In case of k3 it happens in blocks but
-the point still holds:
+case of k2 and from SMEM in case of k3. Here's how it looked for k2:
 
 ```cpp
 for (int iDot = 0; iDot < K; iDot++) {
@@ -427,12 +426,12 @@ for (int iDot = 0; iDot < K; iDot++) {
 
 Then there are \(4096^2\) such loops, one per output element, with two loads per
 iteration: \(4096^3 \cdot 2\) in total. That must be divided by 32, since the
-requests are formed per warp, which gives \(4096^3 \cdot 2 / 32 =
-4{,}294{,}967{,}296\) - our 4.3 G for k2 up to a small delta. The same should
+requests are formed per warp, which gives \(4096^3 \cdot 2 \mathbin{/} 32 =
+4{,}294{,}967{,}296\) --- our 4.3 G for k2 up to a small delta. The same should
 be true for k3, but its number of requests is 1.6 times lower!
 
-Let's take the same snippet from the k3 kernel (we go in blocks now, don't be
-surprised):
+The source code can't explain it: the k3 loop goes in blocks, but there are still
+two loads per iteration:
 
 ```cpp
 for (int bkIdx = 0; bkIdx < K; bkIdx += BLOCKSIZE) {
@@ -444,10 +443,13 @@ for (int bkIdx = 0; bkIdx < K; bkIdx += BLOCKSIZE) {
 }
 ```
 
-and see the SASS code that the compiler generated for its inner loop. The
-instructions below are grouped and annotated by Claude for readability; it's
-not the compiler's order. Note also that the `BLOCKSIZE` we statically define in
-the code is 32.
+So let's look one level deeper, at what the GPU actually executes. NCU shows it
+in the **Source** tab: it's called SASS, the GPU's assembly language. Below is
+what the compiler generated for the inner loop. The two instructions we care
+about are `LDS`, a load from the shared memory, and `FFMA`, a fused
+multiply-add. The listing is grouped and annotated by Claude for readability;
+it's not the compiler's order. Note also that the `BLOCKSIZE` we statically
+define in the code is 32.
 
 ```asm
 // iterations 0-3
@@ -472,60 +474,7 @@ FFMA R18, R39, R18, R17           // acc += A[6] * B[6]
 LDS.U R40, [R0.X4+0x1380]         // B[7]
 FFMA R19, R40, R19, R18           // acc += A[7] * B[7]
 
-// iterations 8-11
-LDS.U.128 R12, [R29+0x20]         // A[8..11] -> R12..R15
-LDS.U R41, [R0.X4+0x1400]         // B[8]
-FFMA R12, R41, R12, R19           // acc += A[8] * B[8]
-LDS.U R32, [R0.X4+0x1480]         // B[9]
-FFMA R13, R32, R13, R12           // acc += A[9] * B[9]
-LDS.U R42, [R0.X4+0x1500]         // B[10]
-FFMA R13, R42, R14, R13           // acc += A[10] * B[10]
-LDS.U R30, [R0.X4+0x1580]         // B[11]
-FFMA R13, R30, R15, R13           // acc += A[11] * B[11]
-
-// iterations 12-15
-LDS.U.128 R4, [R29+0x30]          // A[12..15] -> R4..R7
-LDS.U R31, [R0.X4+0x1600]         // B[12]
-FFMA R4, R31, R4, R13             // acc += A[12] * B[12]
-LDS.U R36, [R0.X4+0x1680]         // B[13]
-FFMA R5, R36, R5, R4              // acc += A[13] * B[13]
-LDS.U R37, [R0.X4+0x1700]         // B[14]
-FFMA R5, R37, R6, R5              // acc += A[14] * B[14]
-LDS.U R34, [R0.X4+0x1780]         // B[15]
-FFMA R5, R34, R7, R5              // acc += A[15] * B[15]
-
-// iterations 16-19
-LDS.U.128 R8, [R29+0x40]          // A[16..19] -> R8..R11
-LDS.U R33, [R0.X4+0x1800]         // B[16]
-FFMA R5, R33, R8, R5              // acc += A[16] * B[16]
-LDS.U R38, [R0.X4+0x1880]         // B[17]
-FFMA R5, R38, R9, R5              // acc += A[17] * B[17]
-LDS.U R39, [R0.X4+0x1900]         // B[18]
-FFMA R10, R39, R10, R5            // acc += A[18] * B[18]
-LDS.U R32, [R0.X4+0x1980]         // B[19]
-FFMA R10, R32, R11, R10           // acc += A[19] * B[19]
-
-// iterations 20-23
-LDS.U.128 R16, [R29+0x50]         // A[20..23] -> R16..R19
-LDS.U R35, [R0.X4+0x1a00]         // B[20]
-FFMA R10, R35, R16, R10           // acc += A[20] * B[20]
-LDS.U R30, [R0.X4+0x1a80]         // B[21]
-FFMA R17, R30, R17, R10           // acc += A[21] * B[21]
-LDS.U R31, [R0.X4+0x1b00]         // B[22]
-FFMA R18, R31, R18, R17           // acc += A[22] * B[22]
-LDS.U R36, [R0.X4+0x1b80]         // B[23]
-FFMA R19, R36, R19, R18           // acc += A[23] * B[23]
-
-// iterations 24-27
-LDS.U.128 R12, [R29+0x60]         // A[24..27] -> R12..R15
-LDS.U R37, [R0.X4+0x1c00]         // B[24]
-FFMA R12, R37, R12, R19           // acc += A[24] * B[24]
-LDS.U R34, [R0.X4+0x1c80]         // B[25]
-FFMA R13, R34, R13, R12           // acc += A[25] * B[25]
-LDS.U R8, [R0.X4+0x1d00]          // B[26]
-FFMA R8, R8, R14, R13             // acc += A[26] * B[26]
-LDS.U R9, [R0.X4+0x1d80]          // B[27]
-FFMA R9, R9, R15, R8              // acc += A[27] * B[27]
+...
 
 // iterations 28-31
 LDS.U.128 R4, [R29+0x70]          // A[28..31] -> R4..R7
@@ -539,12 +488,13 @@ LDS.U R10, [R0.X4+0x1f80]         // B[31]
 FFMA R31, R10, R7, R6             // acc += A[31] * B[31]
 ```
 
-So, two things to notice. First, the compiler uses the static `BLOCKSIZE=32`
-knowledge and fully unrolls the loop. Second and most importantly, it uses the
-vectorized `LDS.U.128` instructions to load 4 elements of A with one
-instruction. That's new!
+Two things to notice. First, the compiler uses the static `BLOCKSIZE=32`
+knowledge and fully unrolls the loop. Second and most importantly, it doesn't
+load the elements of `A` one by one: a single `LDS.U.128` loads 128 bits, or 4
+floats, at once. So for 4 iterations we have 1 load for `A` and 4 for `B`, 5 in
+total.
 
-For comparison, here's the same SASS piece for k2:
+Does the same happen in k2? Here's its SASS:
 
 ```asm
 IMAD.MOV.U32 R19, RZ, RZ, 0x4                // R19 = 4 (bytes per float)
@@ -610,14 +560,17 @@ IADD3 R20, R20, c[0x0][0x164], RZ
 FFMA R2, R7, R4, R2                          // acc += A[iDot] * B[iDot]
 ```
 
-So, no vectorized `LDG.128` loads for k2, only the bare `LDG`s. Is it possible
-that using shared memory blocks merely enabled a better use of the vectorized
-memory access -- and has nothing to do with data locality?
-
 > [!NOTE]
 > `LDG` is a global memory load instruction and we compare it against
 > k3's `LDS`, which is for SMEM, but here it doesn't matter,
 > since as we know those `LDG`s hit the L1 cache anyway.
+
+No, there are no vectorized `LDG.128` loads here, only the bare `LDG`s: one for
+`A` and one for `B` in each iteration, so 8 loads for the same 4 iterations. And
+\(8 / 5 = 1.6\), exactly the drop in the number of requests we saw!
+
+Is it possible that using shared memory blocks merely enabled a better use of
+the vectorized memory access -- and has nothing to do with data locality?
 
 ### Compiler experiments
 
