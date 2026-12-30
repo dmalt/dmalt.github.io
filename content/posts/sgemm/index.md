@@ -350,8 +350,8 @@ in the absolute amount of stall cycles there is drastic (blue: k2, green: k1):
 Note also the LSU utilization rising from 6.05% to 79.8% (it's still what
 bounds **Compute (SM) Throughput**, which is why we see the same 79.8% figure).
 Moreover, it now closely matches the **L1/TEX Cache Throughput** of 79.9%: the
-incoming requests (LSU) are served as cheaply as it gets by the cache -- for k1
-we had 6% vs 99.9%.
+incoming requests (LSU) are served as cheaply as it gets by the cache (recall
+that for k1 we had 6% vs 99.9%).
 
 Altogether it points to the bottleneck shift: it's now about the number of
 requests, not how expensive each one is.
