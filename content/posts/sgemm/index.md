@@ -316,21 +316,21 @@ if (tRow < M && tCol < N) {
 Now threads in the same warp load the same element of matrix A and
 different, but contiguous in memory elements of matrix B.
 
-After the fix we see almost a 13x improvement in the kernel duration: from
-6s to 472 ms (NCU times, k2a). The metrics that we observed earlier
+After the fix we see more than a 13x improvement in the kernel duration: from
+6s to 460 ms (NCU times). The metrics that we observed earlier
 also look much better now:
 
-- Compute (SM) Throughput: `6.05% -> 77.8%` (Bounded now by memory throughput,
-  same `77.8%`)
-- DRAM Throughput: `0.94% -> 8.79%`
-- L1/TEX Cache Throughput: `99.9% -> 77.9%`
+- Compute (SM) Throughput: `6.05% -> 79.8%` (Bounded now by memory throughput,
+  same `79.8%`)
+- DRAM Throughput: `0.94% -> 12.05%`
+- L1/TEX Cache Throughput: `99.9% -> 79.9%`
 - Global Load Sectors/Req: `16.5 -> 2.5`
-- Issued Warp Per Scheduler: `0.03 -> 0.40`
-- Warp Cycles Per Issued Instruction: `250.39 -> 19.89 cycles`
-- Stall LG Throttle: `236 -> 10.9 cycles`
+- Issued Warp Per Scheduler: `0.03 -> 0.41`
+- Warp Cycles Per Issued Instruction: `250.39 -> 19.38 cycles`
+- Stall LG Throttle: `236 -> 10.4 cycles`
 - L1 <- L2 memory traffic: `61 -> 17 GB`
-- FMA pipe utilization: `2.65% -> 34.06%`
-- LSU pipe utilization: `6.05% -> 77.8%`
+- FMA pipe utilization: `2.65% -> 37.41%`
+- LSU pipe utilization: `6.05% -> 79.8%`
 
 The 2.5 sectors/request is easy to verify: all lanes now load the same element
 of `A` (1 sector) and 32 contiguous elements of `B` (4 sectors), so `(1 + 4)/2
@@ -341,11 +341,20 @@ Global Loads now touch far fewer sectors per request on average, the LSU unit
 on L1 is not choking anymore because of how heavy the requests are and we don't
 waste an absurd number of cycles on waiting for it in the warp scheduler. Good.
 
-However, L1's LSU is still the busiest part of the kernel, just not because of
-how slow each request is but because of how many there are: the warp scheduler
-still stalls with that same LG Throttle. Note also the LSU utilization rising
-from 6.05% to 77.8%: it points to that same shift in the limiting factor for L1
-from latency to the number of requests.
+However, L1's LSU is still the busiest part of the kernel: the warp scheduler
+still stalls most with that same LG Throttle, even though the drop
+in the absolute amount of stall cycles there is drastic (blue: k2, green: k1):
+
+![k2 warp stalls](assets/k2_warp_stalls.png)
+
+Note also the LSU utilization rising from 6.05% to 79.8% (it's still what
+bounds **Compute (SM) Throughput**, which is why we see the same 79.8% figure).
+Moreover, it now closely matches the **L1/TEX Cache Throughput** of 79.9%: the
+incoming requests (LSU) are served as cheaply as it gets by the cache -- for k1
+we had 6% vs 99.9%.
+
+Altogether it points to the bottleneck shift: it's now about the number of
+requests, not how expensive each one is.
 
 Note also that the hit rate for L1 is still very high at 94.98%, so most
 of the inefficiency of loading from global memory is absorbed by the L1 cache.
@@ -356,7 +365,7 @@ _Shifting the bottleneck and how the intuition fails us._
 
 {{< kernel.inline "k3_shared_mem" />}}
 
-What Boehm does next in his post is lay out the global memory access textbook
+What Boehm does next is lay out the global memory access textbook
 argument. He argues that since all our loads are to the global memory and
 global memory loads are awfully slow, we can make use of the fact that
 most of the data for SGEMM is being reused and preload the reused matrix blocks
@@ -367,7 +376,7 @@ physically already located in the same place as SMEM. So preloading the data
 into the shared memory should bring about no performance improvement, right?
 
 Well, it still does! The shared memory blocking kernel is about 40% faster: the
-duration shrinks from 472.08ms to 331.04ms, so it's not insignificant. What the
+duration shrinks from 460.32ms to 331.04ms, so it's not insignificant. What the
 hell? Let's check the metrics.
 
 ### Bad GMEM read pattern?
@@ -376,7 +385,7 @@ First, from the **Warp State Statistics** we see that the limiting factor is
 not **Stall LG Throttle** anymore. Instead it's **Stall MIO Throttle** at 26.73
 cycles (MIO is the pipeline concerning the shared memory among other things).
 **Warp Cycles Per Issued Instruction** also worsened to 41.30 cycles. So for
-the warps stalls we went from 10.9/19.89 (LG) to 26.73/41.30 (MIO) cycles --
+the warps stalls we went from 10.4/19.38 (LG) to 26.73/41.30 (MIO) cycles --
 much worse!
 
 On the other hand, we see that the total number of instructions went down from
@@ -816,12 +825,12 @@ generated for our kernels:
 
 | kernel | Requests   | Wavefronts |
 | ------ | ---------- | ---------- |
-| k2a    | 4295491584 | 4295491584 |
+| k2     | 4295491584 | 4295491584 |
 | k3     | 2684354560 | 3221225472 |
 | k3a    | 4294967296 | 4294967296 |
 | k3b    | 3221225472 | 3221225472 |
 
-(k2a - global loads, k3, k3a and k3b - shared loads).
+(k2 - global loads, k3, k3a and k3b - shared loads).
 
 So we see that k3 is the only kernel for which the number of requests doesn't
 match the number of wavefronts. Likely, what happens here is that `LDS.U.128`
@@ -842,7 +851,7 @@ What did we learn from this deep dive? I guess I can boil it down to the followi
 2. Looking at SASS alongside the metrics can provide valuable insights into the
    kernel's performance. And sometimes it's the only way.
 3. Sometimes a better kernel means worse metrics. The kernel stalls about 2x
-   longer per instruction (41.30 vs 19.89 cycles) but executes about 3x fewer
+   longer per instruction (41.30 vs 19.38 cycles) but executes about 3x fewer
    instructions (6G vs 17.7G), which nets out to the 1.4x speedup.
 
 ## 1D blocktiling (k4)
@@ -1727,14 +1736,14 @@ loads so that they don't compete with the FMAs for the scheduler's attention.
 | Kernel            | Duration, ms | Shared load requests | Wavefronts    | Load conflicts | Top stall (cycles of total) | FMA pipe |
 | ----------------- | ------------ | -------------------- | ------------- | -------------- | --------------------------- | -------- |
 | k1 naive          | 6067         | –                    | –             | –              | LG Throttle 236 of 250.39   | 2.65%    |
-| k2a coalesced     | 472          | –                    | –             | –              | LG Throttle 10.9 of 19.89   | 34.06%   |
+| k2 coalesced      | 460          | –                    | –             | –              | LG Throttle 10.4 of 19.38   | 37.41%   |
 | k3 shared mem     | 331          | 2,684,354,560        | 3,221,225,472 | 0              | MIO Throttle 26.73 of 41.30 | 13.89%   |
 | k4 1D tiling      | 149          | 805,306,368          | 1,342,177,280 | 0              | MIO Throttle 6.05 of 15.66  | 30.91%   |
 | k5 2D tiling      | 76.4         | 167,772,160          | 738,197,504   | 301,989,888    | MIO Throttle 3.6 of 10.55   | 61.39%   |
 | k6 vectorized     | 70.8         | 134,217,728          | 671,088,640   | 268,435,456    | MIO Throttle 2.35 of 10.44  | 65.47%   |
 | k7 bank conflicts | 62.47        | 335,544,320          | 402,653,184   | 0              | Not Selected 1.87 of 8.07   | 74.15%   |
 
-- L1/TEX hit rate: 97.32% (k1), 94.98% (k2a)
+- L1/TEX hit rate: 97.32% (k1), 94.98% (k2)
 - Benchmark binary, no profiler: 36 ms (k7), 34 ms (cuBLAS)
 
 ## Wavefronts vs requests
@@ -1743,7 +1752,7 @@ _Significance for the kernel performance._
 
 | Kernel | Duration, ms | Wavefronts, M | ms per M wavefronts |
 | ------ | ------------ | ------------- | ------------------- |
-| k2a    | 472.1        | 4295          | 0.110               |
+| k2     | 460.3        | 4295          | 0.107               |
 | k3a    | 447.0        | 4295          | 0.104               |
 | k3     | 331.0        | 3221          | 0.103               |
 | k3b    | 354.2        | 3221          | 0.110               |
