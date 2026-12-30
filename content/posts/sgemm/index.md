@@ -368,8 +368,9 @@ _Shifting the bottleneck and how the intuition fails us._
 The standard next step here is to lay out the textbook argument about how
 global memory is extremely slow and introduce the shared memory buffer to store
 the chunks of `A` and `B` before computing the dot products, relying on the
-fact that the elements of `A` and `B` are highly reusable (for the N x N matrices
-each element of `A` is used N times).
+fact that the elements of `A` and `B` are highly reusable (for the N x N
+matrices each element of `A` is used N times). This is what Boehm does in his
+worklog and I follow him here with my kernel 3.
 
 But is it what we need? We've just seen that most of our loads are served by
 the L1 cache, which physically is the same memory as SMEM. And our problem is
