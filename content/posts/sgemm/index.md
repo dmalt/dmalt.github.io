@@ -195,8 +195,8 @@ column called **Sectors/Req**. For the **Global Load** row it reads 16.5.
 This is very high! Again, ideally we should touch at most 4 if all the requested
 numbers are different.
 
-Let's see where this number comes from. Here's how we multiply a row of A by a column
-of B:
+Let's see where this number comes from. Here's how we multiply a row of A by a
+column of B:
 
 ```cpp
 const uint tRow = blockIdx.x * blockDim.x + threadIdx.x;
@@ -207,6 +207,8 @@ for (int iDot = 0; iDot < K; iDot++) {
 }
 ```
 
+Note that `threadIdx.x` is the 'fast' thread index, so when a warp is formed,
+it's assembled of threads with the adjacent values of `threadIdx.x`.
 For `A[tRow * K + iDot]`, lanes in a warp, following the `tRow` index, access
 the elements of the row-major matrix A in a column-major fashion, so each of
 the 32 accesses touches a unique sector, 32 sectors in total. Then,
@@ -278,9 +280,14 @@ _Identifying L1 as the bottleneck with the warp state statistics._
 
 {{< kernel.inline "k2a_coalesce_indswap" />}}
 
-To mitigate the observed issues with the naive kernel, we swap `threadIdx.x`
-and `threadIdx.y` between what indexes rows and what columns of A;
-the rest of the kernel stays the same as the naive version:
+To recap, we saw that the naive kernel suffers from coalescing issues when
+reading the elements of matrix `A` from the global memory: `A` is stored in a
+row-major order and we're accessing its column with a fast-varying thread index
+`tRow`.
+
+Note that at the same time the matrix `B` is read in its natural order,
+albeit with a slow-varying index `tCol`. So let's just swap how `tRow` and
+`tCol` are defined: make `tRow` slow and `tCol` fast:
 
 ```cpp
 const uint tCol = blockIdx.x * blockDim.x + threadIdx.x;
@@ -295,24 +302,26 @@ if (tRow < M && tCol < N) {
 ```
 
 > [!NOTE]
-> Boehm in his article does it differently: he uses
-> a single linear thread index `threadIdx.x` and manually wraps it
-> into a 2D structure with:
-> `const uint tCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);`
-> `const uint tRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);`
-> Our approach is equivalent. I just felt bare swapping is a more atomic next step.
+> [Boehm][boehm_post] does it differently here: he uses a single linear thread
+> index `threadIdx.x` and manually wraps it into a 2D structure with:
+>
+> ```cpp
+> const uint tCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);
+> const uint tRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);
+> ```
+>
+> Our approach is equivalent. I just felt like bare swapping is a more atomic
+> next step.
 
-The point of swapping is that `threadIdx.x` is the 'fast' thread index,
-so when a warp is formed, it's assembled of threads with the adjacent values
-of `threadIdx.x`. So what swapping does for us is that threads in the same warp
-now load the same element of matrix A and different, but contiguous in memory
-elements of matrix B.
+Now threads in the same warp load the same element of matrix A and
+different, but contiguous in memory elements of matrix B.
 
 After the fix we see almost a 13x improvement in the kernel duration: from
 6s to 472 ms (NCU times, k2a). The metrics that we observed earlier
 also look much better now:
 
-- Compute (SM) Throughput: `6.05% -> 77.8%` (Bounded now by memory throughput, same `77.8%`)
+- Compute (SM) Throughput: `6.05% -> 77.8%` (Bounded now by memory throughput,
+  same `77.8%`)
 - DRAM Throughput: `0.94% -> 8.79%`
 - L1/TEX Cache Throughput: `99.9% -> 77.9%`
 - Global Load Sectors/Req: `16.5 -> 2.5`
@@ -323,10 +332,14 @@ also look much better now:
 - FMA pipe utilization: `2.65% -> 34.06%`
 - LSU pipe utilization: `6.05% -> 77.8%`
 
-They all point to the same thing: the coalescing fix worked. The Global Loads now
-touch far fewer sectors per request on average, the LSU unit on L1 is not choking
-anymore because of how heavy the requests are and we don't waste an absurd
-number of cycles on waiting for it in the warp scheduler. Good.
+The 2.5 sectors/request is easy to verify: all lanes now load the same element
+of `A` (1 sector) and 32 contiguous elements of `B` (4 sectors), so `(1 + 4)/2
+= 2.5`.
+
+All these metrics point to the same thing: the coalescing fix worked. The
+Global Loads now touch far fewer sectors per request on average, the LSU unit
+on L1 is not choking anymore because of how heavy the requests are and we don't
+waste an absurd number of cycles on waiting for it in the warp scheduler. Good.
 
 However, L1's LSU is still the busiest part of the kernel, just not because of
 how slow each request is but because of how many there are: the warp scheduler
@@ -1677,10 +1690,10 @@ LDS.U.128 R96, [R76+0xa00]     // A for iDot = 5
 Two things to notice. First, `FFMA` instructions are interleaved with the `LDS`
 ones. I've briefly mentioned earlier the [NVIDIA
 doc](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#throughput-of-native-arithmetic-instructions)
-pointing out that on T4 the FMA capacity per SM is at 64 FMAs/cycle. Each SM on T4
-has 4 subprocessors working in parallel, so the supply is
-\(4 \times 32 = 128\), meaning that each FMA takes 2 cycles to process. So we
-must make use of the free cycles to gain efficiency.
+pointing out that on T4 the FMA capacity per SM is at 64 FMAs/cycle. Each SM on
+T4 has 4 subprocessors working in parallel, so the supply is \(4 \times 32 =
+128\), meaning that each FMA takes 2 cycles to process. So we must make use of
+the free cycles to gain efficiency.
 
 Second, to enable such interleaving cuBLAS uses double buffering. Let's look at
 the first two instructions for `iDot = 3`:
@@ -1700,8 +1713,8 @@ FFMA R1, R88, R104, R1
 LDS.U.128 R96, [R76+0xa00]     // A for iDot = 5
 ```
 
-The same double buffering tactic is used for the global memory loads, which I'm not
-showing here for brevity.
+The same double buffering tactic is used for the global memory loads, which I'm
+not showing here for brevity.
 
 To conclude, the cuBLAS kernel has the same warptile structure as `k8/k8a`
 while being about 16% faster and the gain comes from carefully arranging the
@@ -1741,5 +1754,7 @@ _Significance for the kernel performance._
 
 ## References
 
-1. [Boehm's blog post](https://siboehm.com/articles/22/CUDA-MMM)
+1. [Boehm's blog post][boehm_post]
 2. [Analysis-driven optimization post by NVIDIA](https://developer.nvidia.com/blog/analysis-driven-optimization-preparing-for-analysis-with-nvidia-nsight-compute-part-1/)
+
+[boehm_post]: https://siboehm.com/articles/22/CUDA-MMM
